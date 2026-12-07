@@ -18,10 +18,12 @@ export interface AgentAskQuestionItem {
 }
 
 export interface AgentAskQuestionProps {
+	customAnswers?: Readonly<Record<string, string>>;
 	errors?: Readonly<Record<string, ReactNode>>;
 	items: readonly AgentAskQuestionItem[];
 	onAnswer: (id: string, answer: string) => void;
 	onAnswers?: (id: string, answers: readonly string[]) => void;
+	onCustomAnswerChange?: (id: string, value: string) => void;
 	pendingAnswers?: Readonly<
 		Record<string, string | readonly string[] | undefined>
 	>;
@@ -53,10 +55,12 @@ function Spinner() {
 }
 
 export function AgentAskQuestion({
+	customAnswers: controlledCustomAnswers,
 	errors = {},
 	items,
 	onAnswer,
 	onAnswers,
+	onCustomAnswerChange,
 	pendingAnswers = {},
 }: AgentAskQuestionProps) {
 	const [selections, setSelections] = useState<
@@ -65,6 +69,7 @@ export function AgentAskQuestion({
 	const [customAnswers, setCustomAnswers] = useState<
 		Readonly<Record<string, string>>
 	>({});
+	const isCustomAnswerControlled = onCustomAnswerChange !== undefined;
 
 	return (
 		<section
@@ -88,7 +93,9 @@ export function AgentAskQuestion({
 				const selected = (
 					isPending ? pendingSelection : (selections[item.id] ?? [])
 				).filter((option) => options.includes(option));
-				const customAnswer = customAnswers[item.id] ?? "";
+				const customAnswer = isCustomAnswerControlled
+					? (controlledCustomAnswers?.[item.id] ?? "")
+					: (customAnswers[item.id] ?? "");
 				const canSubmit = item.multiple
 					? selected.length > 0 && Boolean(onAnswers)
 					: customAnswer.trim().length > 0;
@@ -233,6 +240,10 @@ export function AgentAskQuestion({
 										disabled={isPending}
 										onChange={(event) => {
 											const value = event.target.value;
+											if (onCustomAnswerChange) {
+												onCustomAnswerChange(item.id, value);
+												return;
+											}
 											setCustomAnswers((current) => ({
 												...current,
 												[item.id]: value,

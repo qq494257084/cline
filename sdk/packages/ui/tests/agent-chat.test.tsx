@@ -17,6 +17,7 @@ import {
 	ReasoningTrigger,
 	ThinkingBlock,
 	ToolActivity,
+	ToolActivityCode,
 	ToolActivityContent,
 	ToolActivityTrigger,
 	WorkActivity,
@@ -112,6 +113,86 @@ describe("@cline/ui agent chat primitives", () => {
 		expect(panel?.getAttribute("data-state")).toBe("closed");
 		expect(panel?.getAttribute("inert")).toBe("");
 		expect(panel?.textContent).toContain("Inspect the shared contract");
+	});
+
+	it("keeps a streaming reasoning body pinned to its newest text", async () => {
+		const renderTrace = (text: string, isStreaming: boolean) => (
+			<Reasoning defaultOpen isStreaming={isStreaming}>
+				<ReasoningTrigger />
+				<ReasoningContent>
+					<span>{text}</span>
+				</ReasoningContent>
+			</Reasoning>
+		);
+
+		await render(renderTrace("first thought", true));
+		const body = container.querySelector<HTMLDivElement>(
+			".cline-chat-reasoning-content",
+		);
+		expect(body).not.toBeNull();
+		if (!body) return;
+
+		// jsdom has no layout: stand in for a height-capped, overflowing body so
+		// the bottom pin has something to move.
+		let scrollTop = 0;
+		Object.defineProperties(body, {
+			clientHeight: { configurable: true, value: 120 },
+			scrollHeight: { configurable: true, value: 480 },
+			scrollTop: {
+				configurable: true,
+				get: () => scrollTop,
+				set: (value: number) => {
+					scrollTop = value;
+				},
+			},
+		});
+
+		await render(renderTrace("first and second thought", true));
+		expect(body.scrollTop).toBe(480);
+
+		// A finished trace keeps whatever position the reader left it at.
+		body.scrollTop = 0;
+		await render(renderTrace("first, second and third thought", false));
+		expect(body.scrollTop).toBe(0);
+	});
+
+	it("offers a full-height toggle only while a code block is clipped", async () => {
+		const renderCode = (text: string) => (
+			<ToolActivityCode expandable>{text}</ToolActivityCode>
+		);
+
+		await render(renderCode("short"));
+		const code = container.querySelector<HTMLPreElement>(
+			".cline-chat-tool-code",
+		);
+		expect(code).not.toBeNull();
+		if (!code) return;
+		expect(
+			container.querySelector(".cline-chat-scroll-expand-toggle"),
+		).toBeNull();
+
+		// jsdom has no layout: stand in for a capped, overflowing block.
+		Object.defineProperties(code, {
+			clientHeight: { configurable: true, value: 120 },
+			scrollHeight: { configurable: true, value: 480 },
+		});
+
+		await render(renderCode("long\nbeyond\nthe cap"));
+		await act(async () => {});
+		const toggle = container.querySelector<HTMLButtonElement>(
+			".cline-chat-scroll-expand-toggle",
+		);
+		expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+		expect(code.style.maxHeight).toBe("");
+
+		await act(async () => toggle?.click());
+		expect(code.style.maxHeight).toBe("none");
+		expect(code.style.overflow).toBe("visible");
+		expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+
+		await act(async () => toggle?.click());
+		expect(code.style.maxHeight).toBe("");
+		expect(toggle?.getAttribute("aria-expanded")).toBe("false");
 	});
 
 	it("renders non-expandable tool activity as static content", async () => {

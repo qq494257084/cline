@@ -1,7 +1,9 @@
 "use client";
 
 import {
+	forwardRef,
 	type HTMLAttributes,
+	type ReactNode,
 	version as reactVersion,
 	useCallback,
 	useEffect,
@@ -65,19 +67,33 @@ export type DisclosureContentProps = Omit<
 	contentClassName: string;
 	isOpen: boolean;
 	lazyContent?: boolean;
+	/** Rendered after the body, outside its scroll box — e.g. a corner toggle. */
+	overlay?: ReactNode;
 	panelId: string;
 	presentation?: DisclosureContentPresentation;
 };
 
-export function DisclosureContent({
-	className,
-	contentClassName,
-	isOpen,
-	lazyContent = false,
-	panelId,
-	presentation = "panel",
-	...props
-}: DisclosureContentProps) {
+/**
+ * The panel body. The ref targets the content element itself, so consumers
+ * that cap its height (the thinking trace) can keep it pinned to the newest
+ * content.
+ */
+export const DisclosureContent = forwardRef<
+	HTMLDivElement,
+	DisclosureContentProps
+>(function DisclosureContent(
+	{
+		className,
+		contentClassName,
+		isOpen,
+		lazyContent = false,
+		overlay,
+		panelId,
+		presentation = "panel",
+		...props
+	},
+	ref,
+) {
 	const [hasOpened, setHasOpened] = useState(isOpen);
 	useEffect(() => {
 		if (isOpen) setHasOpened(true);
@@ -96,18 +112,27 @@ export function DisclosureContent({
 			id={panelId}
 			inert={inert as boolean | undefined}
 		>
-			<div className="cline-chat-disclosure-content-motion-inner">
+			<div
+				className={classNames(
+					"cline-chat-disclosure-content-motion-inner",
+					Boolean(overlay) && "cline-chat-scroll-expand",
+				)}
+			>
 				{shouldRenderContent ? (
-					<div
-						{...props}
-						className={classNames(
-							contentClassName,
-							presentation === "rail" && "cline-chat-panel-rail",
-							className,
-						)}
-					/>
+					<>
+						<div
+							{...props}
+							className={classNames(
+								contentClassName,
+								presentation === "rail" && "cline-chat-panel-rail",
+								className,
+							)}
+							ref={ref}
+						/>
+						{overlay}
+					</>
 				) : null}
 			</div>
 		</div>
 	);
-}
+});

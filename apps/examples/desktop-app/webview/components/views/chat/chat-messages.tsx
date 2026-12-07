@@ -35,6 +35,7 @@ import { STREAMING_TITLE_CLASS } from "./messages/constants";
 import {
 	buildPreviousTimestampMap,
 	buildUserRunCountMap,
+	type ChatRenderItem,
 	collapseCompletedWork,
 	getThoughtDurationMilliseconds,
 	groupChatMessages,
@@ -68,6 +69,10 @@ type ChatMessagesProps = {
 	streamingMessageId?: string | null;
 	pendingToolApprovals: ToolApprovalRequestItem[];
 	pendingAskQuestions: AskQuestionRequestItem[];
+	/** Typed custom answers keyed by request id. Lives outside the keyed chat
+	 * pane so switching sessions and back keeps the text; omit to let the
+	 * question card hold its own draft. */
+	askAnswerDrafts?: Map<string, string>;
 	onApproveToolApproval: (requestId: string) => void | Promise<void>;
 	onRejectToolApproval: (requestId: string) => void | Promise<void>;
 	onAnswerAskQuestion: (
@@ -89,6 +94,9 @@ type ChatMessagesProps = {
 	) => void | Promise<void>;
 	/** Opens the settings page that fixes a credential failure. */
 	onFixCredentials?: (target: "account" | "models") => void;
+	/** Resends the last user prompt unchanged; rendered as a Retry action on
+	 * the newest error message once the run has settled. */
+	onRetryLastPrompt?: () => void | Promise<void>;
 };
 
 type AskQuestionRequestItem = {
@@ -116,6 +124,7 @@ function ChatMessagesImpl({
 	streamingMessageId = null,
 	pendingToolApprovals,
 	pendingAskQuestions,
+	askAnswerDrafts,
 	onApproveToolApproval,
 	onRejectToolApproval,
 	onAnswerAskQuestion,
@@ -126,6 +135,7 @@ function ChatMessagesImpl({
 	errorAction,
 	onProceedWhileRunning,
 	onFixCredentials,
+	onRetryLastPrompt,
 }: ChatMessagesProps) {
 	const hasMessages = messages.length > 0;
 	// Scanned from the tail without copying: this component re-renders on
@@ -190,6 +200,29 @@ function ChatMessagesImpl({
 	const [askQuestionErrors, setAskQuestionErrors] = useState<
 		Record<string, string>
 	>({});
+	// Hydrated on mount: the pane remounts when the user switches back, and the
+	// map is what kept the draft alive while it was unmounted.
+	const [customAnswers, setCustomAnswers] = useState<Record<string, string>>(
+		() => (askAnswerDrafts ? Object.fromEntries(askAnswerDrafts) : {}),
+	);
+	const handleCustomAnswerChange = useCallback(
+		(requestId: string, value: string) => {
+			setCustomAnswers((prev) => {
+				if (value) return { ...prev, [requestId]: value };
+				if (!(requestId in prev)) return prev;
+				const next = { ...prev };
+				delete next[requestId];
+				return next;
+			});
+			if (!askAnswerDrafts) return;
+			if (value) {
+				askAnswerDrafts.set(requestId, value);
+			} else {
+				askAnswerDrafts.delete(requestId);
+			}
+		},
+		[askAnswerDrafts],
+	);
 	const [checkpointActions, setCheckpointActions] = useState<
 		Record<string, "undoing">
 	>({});
@@ -236,6 +269,22 @@ function ChatMessagesImpl({
 	);
 	const isRunActive =
 		status === "starting" || status === "running" || status === "stopping";
+	// The newest live process row: the deepest, latest row of the trailing run.
+	// In collapsed mode only this row may stay auto-expanded, so superseded
+	// rows fold away on their own.
+	const activeProcessRowId = useMemo(() => {
+		if (!isRunActive) return null;
+		const resolveActive = (item: ChatRenderItem | undefined): string | null => {
+			if (!item) return null;
+			if (item.type === "tools") return item.messages.at(-1)?.id ?? null;
+			if (item.type === "message") {
+				return item.reasoningMessages.length > 0 ? item.message.id : null;
+			}
+			if (item.type === "run") return resolveActive(item.items.at(-1));
+			return null;
+		};
+		return resolveActive(renderItems.at(-1));
+	}, [isRunActive, renderItems]);
 	const lastUserItemIndex = renderItems.findLastIndex(
 		(item) =>
 			item.type === "message" &&
@@ -367,6 +416,7 @@ function ChatMessagesImpl({
 			});
 			try {
 				await Promise.resolve(onAnswerAskQuestion(requestId, answer));
+				handleCustomAnswerChange(requestId, "");
 			} catch (err) {
 				const message =
 					err instanceof Error ? err.message : "Could not submit answer.";
@@ -380,7 +430,7 @@ function ChatMessagesImpl({
 				});
 			}
 		},
-		[onAnswerAskQuestion],
+		[onAnswerAskQuestion, handleCustomAnswerChange],
 	);
 
 	const handleCopyMessage = useCallback(
@@ -583,6 +633,7 @@ function ChatMessagesImpl({
 										if (child.type === "tools") {
 											return (
 												<ToolMessageBlock
+													activeProcessRowId={activeProcessRowId}
 													isRunActive={
 														isRunActive && itemIndex > lastUserItemIndex
 													}
@@ -598,6 +649,7 @@ function ChatMessagesImpl({
 										}
 										return (
 											<MessageBubble
+												activeProcessRowId={activeProcessRowId}
 												agentRole={child.agentRole}
 												isLastAssistantMessage={
 													child.message.role === "assistant" &&
@@ -647,6 +699,7 @@ function ChatMessagesImpl({
 										previousItem.type !== "message";
 									return (
 										<MessageBubble
+											activeProcessRowId={activeProcessRowId}
 											agentRole={agentRole}
 											followsWorkingRows={followsWorkingRows}
 											isLastAssistantMessage={
@@ -703,6 +756,13 @@ function ChatMessagesImpl({
 											forkPending={forkingMessageId === message.id}
 											forkError={forkErrors[message.id]}
 											onFixCredentials={onFixCredentials}
+											onRetryLastPrompt={
+												onRetryLastPrompt &&
+												message === lastErrorMessage &&
+												!isRunActive
+													? onRetryLastPrompt
+													: undefined
+											}
 											{...getReasoningProps(reasoningMessages)}
 										/>
 									);
@@ -748,9 +808,13 @@ function ChatMessagesImpl({
 								) : null}
 								{askQuestionItems.length > 0 ? (
 									<AgentAskQuestion
+										customAnswers={customAnswers}
 										errors={askQuestionErrors}
 										items={askQuestionItems}
 										onAnswer={handleAskQuestionAnswer}
+										onCustomAnswerChange={
+											askAnswerDrafts ? handleCustomAnswerChange : undefined
+										}
 										pendingAnswers={askQuestionActions}
 									/>
 								) : null}

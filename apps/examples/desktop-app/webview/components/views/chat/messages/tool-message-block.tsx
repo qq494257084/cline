@@ -12,7 +12,7 @@ import { ToolFileDiff } from "@cline/ui/components/agent-chat/tool-diff";
 import type { ToolLabelPart } from "@cline/ui/components/agent-chat/tool-summary";
 import Ansi from "ansi-to-react";
 import { AlertCircle, Loader2 } from "lucide-react";
-import { memo, useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
 	type ChatMessage,
@@ -24,6 +24,7 @@ import { cn } from "@/lib/utils";
 import { MemoizedMarkdown } from "../../../ui/markdown";
 import { IS_DEBUG, STREAMING_TITLE_CLASS } from "./constants";
 import { MessageImageCarousel } from "./image-carousel";
+import { useProcessRowsCollapseCommand } from "./process-rows-collapse";
 import { getToolNameIcon } from "./tool-icons";
 import {
 	buildToolPresentation,
@@ -62,11 +63,14 @@ function ToolLabel({
 const ToolCallRow = memo(function ToolCallRow({
 	message,
 	isRunActive,
+	isActiveProcessRow = false,
 	onExpandImage,
 	onProceedWhileRunning,
 }: {
 	message: ChatMessage;
 	isRunActive: boolean;
+	/** Whether this is the newest process row of a live run. */
+	isActiveProcessRow?: boolean;
 	onExpandImage?: (image: ChatMessageImage) => void;
 	onProceedWhileRunning?: ProceedWhileRunningHandler;
 }) {
@@ -162,9 +166,27 @@ const ToolCallRow = memo(function ToolCallRow({
 	const [userToggled, setUserToggled] = useState(false);
 	const [isProceeding, setIsProceeding] = useState(false);
 	const [proceedError, setProceedError] = useState<string | null>(null);
+	const processRowsCommand = useProcessRowsCollapseCommand();
+	const handledCommandVersion = useRef(processRowsCommand.version);
+	// A bulk command overrides the row's own disclosure but is not a manual
+	// toggle, so the collapsed-mode rules below keep applying afterwards.
+	useEffect(() => {
+		if (handledCommandVersion.current === processRowsCommand.version) return;
+		handledCommandVersion.current = processRowsCommand.version;
+		setOpen(!processRowsCommand.collapsed);
+	}, [processRowsCommand.collapsed, processRowsCommand.version]);
 	useEffect(() => {
 		if (shouldAutoOpen && !userToggled) setOpen(true);
 	}, [shouldAutoOpen, userToggled]);
+	// Collapsed mode keeps at most one auto-expanded row: once this row is no
+	// longer the newest — or the run has ended — it folds away again, unless
+	// the reader opened it by hand.
+	useEffect(() => {
+		if (!processRowsCommand.collapsed || isActiveProcessRow || userToggled) {
+			return;
+		}
+		setOpen(false);
+	}, [isActiveProcessRow, processRowsCommand.collapsed, userToggled]);
 	const handleOpenChange = useCallback((nextOpen: boolean) => {
 		setUserToggled(true);
 		setOpen(nextOpen);
@@ -268,7 +290,10 @@ const ToolCallRow = memo(function ToolCallRow({
 						<MemoizedMarkdown content={submitText} />
 					</div>
 				) : summary.outputText ? (
-					<ToolActivityCode className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-xs">
+					<ToolActivityCode
+						className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-xs"
+						expandable
+					>
 						{summary.outputText}
 					</ToolActivityCode>
 				) : null}
@@ -346,11 +371,14 @@ export const ToolMessageBlock = memo(
 	function ToolMessageBlock({
 		messages,
 		isRunActive,
+		activeProcessRowId,
 		onExpandImage,
 		onProceedWhileRunning,
 	}: {
 		messages: ChatMessage[];
 		isRunActive: boolean;
+		/** Id of the newest live process row, so only it stays auto-expanded. */
+		activeProcessRowId?: string | null;
 		onExpandImage?: (image: ChatMessageImage) => void;
 		onProceedWhileRunning?: ProceedWhileRunningHandler;
 	}) {
@@ -359,6 +387,7 @@ export const ToolMessageBlock = memo(
 			<div className="flex flex-col gap-1">
 				{messages.map((message) => (
 					<ToolCallRow
+						isActiveProcessRow={message.id === activeProcessRowId}
 						isRunActive={isRunActive}
 						key={message.id}
 						message={message}
@@ -371,6 +400,7 @@ export const ToolMessageBlock = memo(
 	},
 	(prev, next) =>
 		prev.isRunActive === next.isRunActive &&
+		prev.activeProcessRowId === next.activeProcessRowId &&
 		prev.messages.length === next.messages.length &&
 		prev.messages.every((message, index) => message === next.messages[index]) &&
 		prev.onExpandImage === next.onExpandImage &&

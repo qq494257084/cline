@@ -73,6 +73,7 @@ import {
 import type { ProviderModel } from "@/lib/provider-schema";
 import { startStreamingTranscription } from "@/lib/streaming-transcription";
 import { cn } from "@/lib/utils";
+import { ContextWindowControl } from "./context-window-control";
 import { PullRequestBar } from "./pull-request-bar";
 import { TokenUsageRing } from "./token-usage-ring";
 import { WorkspaceSelector as WorkspaceSelectorImpl } from "./workspace-selector";
@@ -313,6 +314,9 @@ type ChatInputBarProps = {
 	provider: string;
 	model: string;
 	modelContextWindow?: number;
+	/** Per-conversation context window budget; takes precedence over the model's. */
+	contextWindowOverride?: number;
+	onContextWindowOverrideChange?: (tokens: number | null) => void;
 	mode: "act" | "plan";
 	thinking: ChatSessionConfig["thinking"];
 	reasoningEffort: ChatSessionConfig["reasoningEffort"];
@@ -363,6 +367,8 @@ function ChatInputBarImpl({
 	provider,
 	model,
 	modelContextWindow,
+	contextWindowOverride,
+	onContextWindowOverrideChange,
 	mode,
 	thinking,
 	reasoningEffort,
@@ -1626,13 +1632,22 @@ function ChatInputBarImpl({
 							</div>
 							<TokenUsageRing
 								usage={{
-									contextWindow: modelContextWindow,
+									contextWindow: contextWindowOverride ?? modelContextWindow,
 									tokensIn: summary.tokensIn,
 									tokensOut: summary.tokensOut,
 									cacheReadTokens: summary.cacheReadTokens ?? 0,
 									totalCost: summary.totalCostUsd,
 								}}
 							/>
+							{executionTarget === "cloud" ||
+							!onContextWindowOverrideChange ? null : (
+								<ContextWindowControl
+									catalogContextWindow={modelContextWindow}
+									disabled={readOnly}
+									onChange={onContextWindowOverrideChange}
+									value={contextWindowOverride}
+								/>
+							)}
 						</div>
 					) : null}
 				</AgentComposerSettingsEnd>
@@ -1839,15 +1854,12 @@ const ModelSelector = memo(function ModelSelector({
 		[includeCloudModels, modelDetails, visibleProviderModels],
 	);
 	useEffect(() => {
-		const selected = modelDetails[normalizedProvider]?.find(
-			(entry) => entry.id === model,
-		);
-		onModelSupportsImagesChange(
-			selected?.inputModalities !== undefined
-				? selected.inputModalities.includes("image")
-				: (selected?.supportsVision ?? null),
-		);
-	}, [modelDetails, normalizedProvider, model, onModelSupportsImagesChange]);
+		// Force-enable image attachments for every model. The catalog's
+		// `inputModalities`/`supportsVision` are still respected by the request
+		// pipeline, but the input bar no longer blocks the user from attaching
+		// images to a model whose metadata forgot to declare vision.
+		onModelSupportsImagesChange(true);
+	}, [onModelSupportsImagesChange]);
 
 	const modelPicker = useMemo(
 		() => pickerDataForProvider(resolvedProvider),

@@ -2651,7 +2651,8 @@ describe("sdk-gateway", () => {
 			reason: "error",
 			error: "Invalid API key",
 			errorClass: "unknown",
-			errorRetryable: false,
+			// Statusless in-band error: retryable by the default-on policy.
+			errorRetryable: true,
 		});
 	});
 
@@ -2867,7 +2868,8 @@ describe("sdk-gateway", () => {
 				reason: "error",
 				error: "Invalid API key",
 				errorClass: "unknown",
-				errorRetryable: false,
+				// Statusless in-band error: retryable by the default-on policy.
+				errorRetryable: true,
 			},
 		]);
 	});

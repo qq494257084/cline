@@ -763,6 +763,93 @@ describe("LocalRuntimeHost", () => {
 		expect(session.config.thinkingBudgetTokens).toBeUndefined();
 	});
 
+	it("merges a context window budget into the live provider config", async () => {
+		const sessionId = "sess-context-window-connection-update";
+		const manifest = createManifest(sessionId);
+		const sessionService = {
+			ensureSessionsDir: vi.fn().mockReturnValue("/tmp/sessions"),
+			createRootSessionWithArtifacts: vi.fn().mockResolvedValue({
+				manifestPath: "/tmp/manifest.json",
+				messagesPath: "/tmp/messages.json",
+				manifest,
+			}),
+			persistSessionMessages: vi.fn(),
+			updateSessionStatus: vi.fn().mockResolvedValue({ updated: true }),
+			writeSessionManifest: vi.fn(),
+			listSessions: vi.fn().mockResolvedValue([]),
+			deleteSession: vi.fn().mockResolvedValue({ deleted: true }),
+		};
+		const runtimeBuilder = {
+			build: vi.fn().mockReturnValue({ tools: [], shutdown: vi.fn() }),
+		};
+		const agent = {
+			run: vi.fn().mockResolvedValue(createResult()),
+			continue: vi.fn().mockResolvedValue(createResult()),
+			getMessages: vi.fn().mockReturnValue([]),
+			getAgentId: vi.fn().mockReturnValue("agent-root-1"),
+			getConversationId: vi.fn().mockReturnValue("conv-root-1"),
+			abort: vi.fn(),
+			subscribeEvents: vi.fn().mockReturnValue(() => {}),
+			updateConnection: vi.fn(),
+			canStartRun: vi.fn().mockReturnValue(true),
+			shutdown: vi.fn().mockResolvedValue(undefined),
+		};
+		const manager = new RuntimeHostUnderTest({
+			distinctId,
+			sessionService: sessionService as never,
+			runtimeBuilder: runtimeBuilder as never,
+			createAgent: vi.fn(() => agent as never),
+		});
+
+		await manager.startSession(
+			normalizeStartInput({
+				config: createConfig({ sessionId }),
+				interactive: true,
+			}),
+		);
+
+		const getSessionOrThrow = Reflect.get(
+			manager as object,
+			"getSessionOrThrow",
+		) as (sessionId: string) => { config: CoreSessionConfig };
+		const session = Reflect.apply(getSessionOrThrow, manager, [sessionId]) as {
+			config: CoreSessionConfig;
+		};
+
+		await manager.updateSessionConnection(sessionId, {
+			providerConfig: {
+				providerId: "anthropic",
+				modelId: "claude-3-5-sonnet",
+				timeoutMs: 4242,
+				maxInputTokens: 1_000_000,
+			} as never,
+		});
+		await manager.updateSessionConnection(sessionId, {
+			contextWindow: 200_000,
+		});
+
+		// The budget replaces only the input limit: unrelated provider fields
+		// (endpoint tuning, credentials, catalog) must survive the update, and the
+		// agent must receive the merged config rather than the bare budget.
+		expect(session.config.providerConfig).toMatchObject({
+			timeoutMs: 4242,
+			maxInputTokens: 200_000,
+		});
+		expect(agent.updateConnection).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				providerConfig: expect.objectContaining({ maxInputTokens: 200_000 }),
+			}),
+		);
+		expect(
+			agent.updateConnection.mock.calls.at(-1)?.[0] as Record<string, unknown>,
+		).not.toHaveProperty("contextWindow");
+
+		await manager.updateSessionConnection(sessionId, { contextWindow: null });
+
+		expect(session.config.providerConfig?.maxInputTokens).toBeUndefined();
+		expect(session.config.providerConfig).toMatchObject({ timeoutMs: 4242 });
+	});
+
 	it("captures active session lookup misses as handled telemetry", async () => {
 		const adapter = {
 			name: "test",

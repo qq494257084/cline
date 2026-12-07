@@ -95,7 +95,9 @@ and submits its callbacks.
 `AgentAskQuestion` answers single-choice items as soon as an option is picked
 and also accepts a typed custom answer. The host owns pending answers, errors,
 and response transport. Multiple-choice items set `multiple: true` and provide
-`onAnswers` for explicit array submission.
+`onAnswers` for explicit array submission. Supplying `onCustomAnswerChange`
+(with `customAnswers`) moves typed drafts to the host so they outlive the card's
+unmounting; without it the card keeps its own draft.
 
 `AgentComposer` and its body, field, textarea, actions, attachments, and settings
 primitives share the desktop input presentation without taking ownership of

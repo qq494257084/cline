@@ -7,6 +7,7 @@ import {
 	type HTMLAttributes,
 	type MouseEvent as ReactMouseEvent,
 	type ReactNode,
+	type UIEvent as ReactUIEvent,
 	type Ref,
 	type RefCallback,
 	useCallback,
@@ -24,6 +25,11 @@ import {
 	type DisclosureState,
 	useDisclosureState,
 } from "./disclosure.js";
+import {
+	expandedScrollStyle,
+	ScrollExpandToggle,
+	useScrollExpand,
+} from "./scroll-expand.js";
 
 const STICK_TO_BOTTOM_THRESHOLD_PX = 24;
 const SCROLL_BUTTON_THRESHOLD_PX = 120;
@@ -549,18 +555,77 @@ export type ReasoningContentProps = Omit<
 };
 
 export const ReasoningContent = ({
+	onScroll,
 	presentation,
+	style,
 	...props
 }: ReasoningContentProps) => {
-	const { isOpen, panelId } = useReasoning();
+	const { isOpen, isStreaming, panelId } = useReasoning();
+	const { expanded, overflowing, ref: bodyRef, toggle } = useScrollExpand();
+	const stickToBottom = useRef(true);
+
+	// Re-pin on every open: a fresh read starts at the newest text.
+	useEffect(() => {
+		if (isOpen) stickToBottom.current = true;
+	}, [isOpen]);
+
+	// The body is height-capped, so a growing trace would otherwise leave the
+	// reader stuck on its first lines. Keep the newest text in view while it
+	// streams; scrolling up releases the pin until the bottom is reached again.
+	useLayoutEffect(() => {
+		if (!isOpen || !isStreaming || !stickToBottom.current) return;
+		const body = bodyRef.current;
+		if (body) body.scrollTop = body.scrollHeight;
+	});
+
+	// The body can also grow after the commit that carried the new text (async
+	// highlighting, incremental markdown), so follow DOM mutations too.
+	useEffect(() => {
+		const body = bodyRef.current;
+		if (!body || !isOpen || !isStreaming) return;
+		const keepPinned = () => {
+			if (stickToBottom.current) body.scrollTop = body.scrollHeight;
+		};
+		const observer = new MutationObserver(keepPinned);
+		observer.observe(body, {
+			characterData: true,
+			childList: true,
+			subtree: true,
+		});
+		return () => observer.disconnect();
+	}, [bodyRef, isOpen, isStreaming]);
+
+	const handleScroll = useCallback(
+		(event: ReactUIEvent<HTMLDivElement>) => {
+			onScroll?.(event);
+			const body = event.currentTarget;
+			stickToBottom.current =
+				body.scrollHeight - body.scrollTop - body.clientHeight <=
+				STICK_TO_BOTTOM_THRESHOLD_PX;
+		},
+		[onScroll],
+	);
+
 	return (
 		<DisclosureContent
 			{...props}
 			contentClassName="cline-chat-reasoning-content"
 			isOpen={isOpen}
 			lazyContent
+			onScroll={handleScroll}
+			overlay={
+				expanded || overflowing ? (
+					<ScrollExpandToggle
+						expanded={expanded}
+						label="thinking trace"
+						onToggle={toggle}
+					/>
+				) : null
+			}
 			panelId={panelId}
 			presentation={presentation}
+			ref={bodyRef}
+			style={{ ...style, ...expandedScrollStyle(expanded) }}
 		/>
 	);
 };
@@ -976,14 +1041,43 @@ export const ToolActivityDetails = ({
 	/>
 );
 
-export type ToolActivityCodeProps = HTMLAttributes<HTMLPreElement>;
+export type ToolActivityCodeProps = HTMLAttributes<HTMLPreElement> & {
+	/** Offers a hover-revealed toggle that drops a caller's height cap. */
+	expandable?: boolean;
+};
 
 export const ToolActivityCode = ({
 	className,
+	expandable = false,
+	style,
 	...props
-}: ToolActivityCodeProps) => (
-	<pre className={classNames("cline-chat-tool-code", className)} {...props} />
-);
+}: ToolActivityCodeProps) => {
+	const scrollExpand = useScrollExpand<HTMLPreElement>();
+	const code = (
+		<pre
+			{...props}
+			className={classNames("cline-chat-tool-code", className)}
+			ref={expandable ? scrollExpand.ref : undefined}
+			style={{
+				...style,
+				...(expandable ? expandedScrollStyle(scrollExpand.expanded) : null),
+			}}
+		/>
+	);
+	if (!expandable) return code;
+	return (
+		<div className="cline-chat-scroll-expand">
+			{code}
+			{scrollExpand.expanded || scrollExpand.overflowing ? (
+				<ScrollExpandToggle
+					expanded={scrollExpand.expanded}
+					label="output"
+					onToggle={scrollExpand.toggle}
+				/>
+			) : null}
+		</div>
+	);
+};
 
 function BrainIcon({ className }: { className?: string }) {
 	return (

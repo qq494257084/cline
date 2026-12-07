@@ -42,6 +42,24 @@ const sidecarOutfile = (targetTriple: string): string => {
 	return `./src-tauri/bin/code-sidecar-${targetTriple}${extension}`;
 };
 
+// Invoke `bun build` with an explicit argv array via Bun.spawn instead of the
+// `$` shell template. The telemetry `--define process.env.X=""` args carry
+// embedded quote characters that bun's Windows `$` shell refuses to pass to a
+// batch file ("refusing to pass argument with cmd.exe special characters").
+// Spawning the running bun binary directly bypasses cmd.exe entirely, so the
+// same defines work on every host.
+const runBunBuild = async (args: string[]): Promise<void> => {
+	const proc = Bun.spawn([process.execPath, "build", ...args], {
+		stdin: "inherit",
+		stdout: "inherit",
+		stderr: "inherit",
+	});
+	const exitCode = await proc.exited;
+	if (exitCode !== 0) {
+		throw new Error(`bun build --compile failed with exit code ${exitCode}`);
+	}
+};
+
 const buildSidecar = async (
 	targetTriple: string,
 	outfile = sidecarOutfile(targetTriple),
@@ -73,9 +91,27 @@ const buildSidecar = async (
 		"--compile-exec-argv=--use-system-ca",
 	];
 	if (bunTarget) {
-		await $`bun build ${entrypoint} --compile --target=${bunTarget} ${runtimeIsolationArgs} ${optimizationArgs} ${defines} --outfile ${outfile}`;
+		await runBunBuild([
+			entrypoint,
+			"--compile",
+			"--target",
+			bunTarget,
+			...runtimeIsolationArgs,
+			...optimizationArgs,
+			...defines,
+			"--outfile",
+			outfile,
+		]);
 	} else {
-		await $`bun build ${entrypoint} --compile ${runtimeIsolationArgs} ${optimizationArgs} ${defines} --outfile ${outfile}`;
+		await runBunBuild([
+			entrypoint,
+			"--compile",
+			...runtimeIsolationArgs,
+			...optimizationArgs,
+			...defines,
+			"--outfile",
+			outfile,
+		]);
 	}
 	return outfile;
 };
@@ -101,6 +137,25 @@ const buildSidecar = async (
 // already exists, so seed those two files from the @oven/bun-<target> npm
 // packages first; desktop-publish.yml does exactly that in its Windows job.
 const buildRemoteHelpers = async (): Promise<void> => {
+	// Cross-compiling the Linux SSH helpers requires bun to download and extract
+	// the Linux runtime, which fails on a Windows host unless
+	// `$BUN_INSTALL_CACHE_DIR/bun-<target>-v<version>` is pre-seeded (the
+	// desktop-publish.yml Windows job does that seeding). A local Windows desktop
+	// build has no use for the SSH helpers, so skip them here and drop a
+	// placeholder so the tauri `resources: ["bin/remote-helpers/*"]` glob still
+	// matches an existing file instead of erroring on an empty directory. Set
+	// BUN_REMOTE_HELPERS_SEEDED=1 (with the cache seeded) to force-build them.
+	if (process.platform === "win32" && !process.env.BUN_REMOTE_HELPERS_SEEDED) {
+		console.warn(
+			"Skipping Linux remote-helper cross-compile on Windows host (SSH helpers are not used by the local desktop bundle).",
+		);
+		await $`mkdir -p src-tauri/bin/remote-helpers`;
+		await Bun.write(
+			"./src-tauri/bin/remote-helpers/.local-build.placeholder",
+			"Placeholder so the remote-helpers resource glob resolves on a local Windows build.\n",
+		);
+		return;
+	}
 	for (const targetTriple of [
 		"x86_64-unknown-linux-gnu",
 		"aarch64-unknown-linux-gnu",

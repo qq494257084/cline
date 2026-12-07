@@ -53,7 +53,6 @@ import { createRetryEmptyResponseMiddleware } from "./middleware/retry-empty-res
 import {
 	isAnthropicCompatibleModel,
 	isCerebrasProvider,
-	modelSupportsImageInput,
 	resolveModelFamily,
 } from "./model-facts";
 import {
@@ -387,15 +386,21 @@ function buildAiSdkRequestMessages(
 	context: GatewayProviderContext,
 	systemPrompt?: string,
 ) {
+	// Force-include "image" in the input modalities handed to the message
+	// formatter. Catalog metadata is frequently incomplete (a vision-capable
+	// model may declare only `["text"]`, or omit `capabilities` entirely);
+	// stripping user-attached images silently is worse than letting the
+	// provider reject an actual image if it truly can't handle it.
+	const declaredInputModalities = context.model.modalities?.input;
+	const supportedInputModalities: readonly string[] = declaredInputModalities
+		? declaredInputModalities.includes("image")
+			? declaredInputModalities
+			: [...declaredInputModalities, "image"]
+		: ["text", "image"];
+
 	const aiMessages = toAiSdkMessages(request.messages, systemPrompt, {
 		includeReasoning: shouldIncludeReasoningHistory(request, context),
-		supportedInputModalities:
-			context.model.modalities?.input ??
-			(context.model.capabilities
-				? modelSupportsImageInput(context)
-					? ["text", "image"]
-					: ["text"]
-				: undefined),
+		supportedInputModalities,
 	}) as Array<Record<string, unknown>>;
 
 	if (shouldApplyBedrockCachePoint(request, context)) {
@@ -1466,6 +1471,24 @@ interface CapturedStreamError {
 	reported?: boolean;
 }
 
+/**
+ * Marks errors thrown for locally-validated, deterministic outcomes (e.g.
+ * generated images rejected by the media budget): a retry re-emits the same
+ * rejection, so the catch-all statusless-errors-retry policy must not retry
+ * them. Applied where the error is synthesized, checked where it is captured.
+ */
+const DETERMINISTIC_ERROR_MARKER = Symbol.for(
+	"cline.llms.deterministicProviderError",
+);
+
+function isDeterministicError(error: unknown): boolean {
+	return (
+		error != null &&
+		typeof error === "object" &&
+		(error as Record<symbol, unknown>)[DETERMINISTIC_ERROR_MARKER] === true
+	);
+}
+
 function captureStreamError(error: unknown): CapturedStreamError {
 	return {
 		message: extractErrorMessage(error),
@@ -1959,6 +1982,11 @@ async function* emitAiSdkEvents(
 						"Model returned no supported media",
 				),
 			);
+			// Locally-synthesized validation failures (oversized media,
+			// unsupported output) are deterministic: retrying re-emits the
+			// same rejection, so they are not retryable even under the
+			// statusless-errors-retry policy.
+			streamError.retryable = false;
 		}
 	}
 
@@ -2240,9 +2268,13 @@ function createAiSdkProvider(
 						};
 					}
 					if (emittedImages === 0) {
-						throw new Error(
+						const error = new Error(
 							rejectedImageError ?? "Image model returned no supported images",
 						);
+						(error as unknown as Record<symbol, unknown>)[
+							DETERMINISTIC_ERROR_MARKER
+						] = true;
+						throw error;
 					}
 					if (result.usage) {
 						yield {
@@ -2408,6 +2440,12 @@ function createAiSdkProvider(
 				// Prefer the real provider error captured in onError over the generic
 				// NoOutputGeneratedError that the AI SDK throws when 0 steps are recorded.
 				const captured = capturedError.current ?? captureStreamError(error);
+				// Locally-synthesized deterministic failures (rejected image output)
+				// retry to the same result; the statusless-errors-retry policy must
+				// not apply to them.
+				if (isDeterministicError(error)) {
+					captured.retryable = false;
+				}
 				const msg = captured.message;
 				if (log?.error) {
 					log.error("[ai-sdk] provider error", {

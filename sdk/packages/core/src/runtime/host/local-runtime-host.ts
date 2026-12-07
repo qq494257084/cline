@@ -14,6 +14,7 @@ import {
 	normalizeUserInput,
 } from "@cline/shared";
 import { setHomeDirIfUnset } from "@cline/shared/storage";
+import { logHubMessage } from "../../hub/server/hub-server-logging";
 import { isOAuthProvider } from "../../auth/provider-auth-registry";
 import {
 	createCompactionStateAwarePrepareTurn,
@@ -445,8 +446,15 @@ export class LocalRuntimeHost implements RuntimeHost {
 	): Promise<StartSessionResult> {
 		const source = input.source ?? SessionSource.CLI;
 		const startedAt = nowIso();
+		let phaseAt = performance.now();
 		const startInput: ResolvedStartSessionInput =
 			await this.applyInitialOAuthCredentials(input);
+		logHubMessage("info", "start_session.timing", {
+			sessionId,
+			phase: "oauth",
+			elapsedMs: Math.round(performance.now() - phaseAt),
+		});
+		phaseAt = performance.now();
 		const initialMessages = startInput.initialMessages ?? [];
 		const initialUsage =
 			initialMessages.length > 0
@@ -627,6 +635,12 @@ export class LocalRuntimeHost implements RuntimeHost {
 				await this.persistSessionMetadata(sessionId, () => metadata);
 			},
 		});
+		logHubMessage("info", "start_session.timing", {
+			sessionId,
+			phase: "bootstrap",
+			elapsedMs: Math.round(performance.now() - phaseAt),
+		});
+		phaseAt = performance.now();
 		const initialSessionMetadata = withSessionHistoryOriginMetadata(
 			withSessionGitMetadata(
 				{
@@ -647,6 +661,12 @@ export class LocalRuntimeHost implements RuntimeHost {
 			distinctId: this.distinctId,
 			runCommandExecutionController: this.runCommandExecutionController,
 		});
+		logHubMessage("info", "start_session.timing", {
+			sessionId,
+			phase: "runtime_build",
+			elapsedMs: Math.round(performance.now() - phaseAt),
+		});
+		phaseAt = performance.now();
 		const configWithProvider = bootstrap.config;
 		const providerConfig = bootstrap.providerConfig;
 		if (runtime.teamRuntime && !configWithProvider.teamName?.trim()) {
@@ -1610,6 +1630,29 @@ export class LocalRuntimeHost implements RuntimeHost {
 		if (updates.headers !== undefined) session.config.headers = updates.headers;
 		if (updates.providerConfig !== undefined)
 			session.config.providerConfig = updates.providerConfig;
+		// A context window override is merged into the live provider config
+		// instead of replacing it, so the client only has to send the budget and
+		// catalog/credential/model-catalog fields survive the update. The merged
+		// object is handed to the agent (per-run model info) and the delegated
+		// config provider (subagents/teammates) so every budget sees one number.
+		if (updates.contextWindow !== undefined) {
+			const nextProviderConfig: NonNullable<
+				CoreSessionConfig["providerConfig"]
+			> = session.config.providerConfig
+				? { ...session.config.providerConfig }
+				: {
+						providerId: session.config.providerId,
+						modelId: session.config.modelId,
+					};
+			if (updates.contextWindow === null) {
+				delete nextProviderConfig.maxInputTokens;
+			} else {
+				nextProviderConfig.maxInputTokens = updates.contextWindow;
+			}
+			session.config.providerConfig = nextProviderConfig;
+			updates.providerConfig = nextProviderConfig;
+			delete updates.contextWindow;
+		}
 		if (Object.hasOwn(updates, "reasoningEffort")) {
 			session.config.reasoningEffort = updates.reasoningEffort ?? undefined;
 		}

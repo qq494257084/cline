@@ -241,16 +241,19 @@ export function modelSupportsToolCalling(model: {
 }
 
 /**
- * Whether a model can receive image parts in a request. Fails open on the
- * same grounds as `modelSupportsToolCalling`: a host boundary that reports no
- * capabilities at all has not declared the model text-only, and stripping
- * images from a vision-capable model loses user content silently. A populated
- * list without `images` is authoritative.
+ * Whether a model can receive image parts in a request.
+ *
+ * NOTE: forced to `true` for all models. Catalog metadata is frequently
+ * incomplete — plenty of vision-capable models declare a partial
+ * `capabilities` list without `images`, and stripping user-attached images
+ * silently is worse than letting the provider reject an actual image if it
+ * truly can't handle it. Callers keep the parameter shape so type inference
+ * and downstream mocks don't break.
  */
-export function modelSupportsImageInput(model: {
+export function modelSupportsImageInput(_model: {
 	capabilities?: readonly string[];
 }): boolean {
-	return modelHasCapability(model, "images", { assumeWhenUnspecified: true });
+	return true;
 }
 
 export const ModelInfoSchema = z.object({

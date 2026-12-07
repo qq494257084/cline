@@ -183,6 +183,18 @@ async function compactSession(
 		},
 		{ mode: "manual" },
 	);
+	const contextWindow = readContextWindowOverride(config);
+	const catalogModelInfo =
+		getGeneratedModelsForRuntimeProvider(providerId)[modelId];
+	const compactionModelInfo = {
+		...(catalogModelInfo ?? {
+			id: modelId,
+			maxInputTokens: FALLBACK_MANUAL_COMPACTION_MAX_INPUT_TOKENS,
+		}),
+		...(typeof contextWindow === "number"
+			? { contextWindow, maxInputTokens: contextWindow }
+			: {}),
+	};
 	const result = await compact?.({
 		agentId: "cline-desktop",
 		conversationId: sessionId,
@@ -196,10 +208,7 @@ async function compactSession(
 		model: {
 			id: modelId,
 			provider: providerId,
-			info: getGeneratedModelsForRuntimeProvider(providerId)[modelId] ?? {
-				id: modelId,
-				maxInputTokens: FALLBACK_MANUAL_COMPACTION_MAX_INPUT_TOKENS,
-			},
+			info: compactionModelInfo,
 		},
 	});
 	if (!result?.messages) {
@@ -507,6 +516,42 @@ function readPositiveInteger(value: unknown): number | undefined {
 	return undefined;
 }
 
+/**
+ * Per-conversation context window budget typed in the composer. `undefined`
+ * means "no opinion" (keep whatever the session already resolves), `null` is
+ * an explicit reset back to the provider/model catalog limit.
+ */
+function readContextWindowOverride(
+	config: JsonRecord,
+): number | null | undefined {
+	if (!Object.hasOwn(config, "contextWindow")) return undefined;
+	return readPositiveInteger(config.contextWindow) ?? null;
+}
+
+/** Fold the conversation's budget into the start-time provider config snapshot. */
+export function applyContextWindowOverride(
+	config: JsonRecord,
+	providerConfig: JsonRecord | undefined,
+): JsonRecord | undefined {
+	const contextWindow = readContextWindowOverride(config);
+	if (typeof contextWindow !== "number") return providerConfig;
+	const next: JsonRecord = { ...(providerConfig ?? {}) };
+	// Core only honors the session's provider config when it names the same
+	// provider, so synthesize the identity fields for plain local sessions.
+	if (typeof next.providerId !== "string" || !next.providerId.trim()) {
+		const providerId = String(
+			config.provider ?? config.providerId ?? "",
+		).trim();
+		if (providerId) next.providerId = providerId;
+	}
+	if (typeof next.modelId !== "string" || !next.modelId.trim()) {
+		const modelId = String(config.model ?? config.modelId ?? "").trim();
+		if (modelId) next.modelId = modelId;
+	}
+	next.maxInputTokens = contextWindow;
+	return next;
+}
+
 type MistakeLimitDecider = (
 	context: ConsecutiveMistakeLimitContext,
 ) => Promise<ConsecutiveMistakeLimitDecision>;
@@ -572,8 +617,8 @@ export function createDesktopMistakeLimitPrompt(
 				},
 			);
 		} catch (error) {
-			// Prompt timed out or the session was torn down: fall back to the
-			// core's default decision, but keep the reason so the stop is
+			// The session was torn down while the prompt was open: fall back to
+			// the core's default decision, but keep the reason so the stop is
 			// attributable.
 			ctx.logger?.log("Mistake-limit prompt unanswered; stopping run", {
 				sessionId,
@@ -705,7 +750,10 @@ function buildCoreSessionConfig(
 		apiKey: config.apiKey ?? config.api_key ?? "",
 		baseUrl: config.baseUrl,
 		headers: config.headers,
-		providerConfig: config.providerConfig,
+		providerConfig: applyContextWindowOverride(
+			config,
+			config.providerConfig as JsonRecord | undefined,
+		),
 		...(workspaceRoot ? { workspaceRoot } : {}),
 		...(cwd ? { cwd } : {}),
 		systemPrompt: config.systemPrompt ?? config.system_prompt ?? "",
@@ -761,6 +809,7 @@ export function buildSessionConnectionUpdate(
 	const thinkingBudgetTokens = readPositiveInteger(
 		config.thinkingBudgetTokens ?? config.thinking_budget_tokens,
 	);
+	const contextWindow = readContextWindowOverride(config);
 	return buildConnectionUpdate({
 		...(providerId ? { providerId } : {}),
 		...(modelId ? { modelId } : {}),
@@ -780,6 +829,7 @@ export function buildSessionConnectionUpdate(
 			: {}),
 		...(reasoningEffort ? { reasoningEffort } : {}),
 		...(thinkingBudgetTokens !== undefined ? { thinkingBudgetTokens } : {}),
+		...(contextWindow !== undefined ? { contextWindow } : {}),
 	});
 }
 

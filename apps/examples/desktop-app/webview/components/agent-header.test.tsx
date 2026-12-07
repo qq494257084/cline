@@ -513,3 +513,51 @@ describe("AgentHeader subagent session badge", () => {
 		expect(container.querySelector("#diff-stats")).not.toBeNull();
 	});
 });
+
+describe("AgentHeader process rows controls", () => {
+	const renderControls = async (
+		props: Partial<Parameters<typeof AgentHeader>[0]> = {},
+	) => {
+		await act(async () => {
+			root.render(
+				<AgentHeader
+					onCollapseProcessRows={vi.fn()}
+					onExpandProcessRows={vi.fn()}
+					status="completed"
+					title="S"
+					{...props}
+				/>,
+			);
+		});
+	};
+
+	it("offers separate collapse and expand actions", async () => {
+		const onCollapseProcessRows = vi.fn();
+		const onExpandProcessRows = vi.fn();
+		await renderControls({ onCollapseProcessRows, onExpandProcessRows });
+
+		const collapse = container.querySelector<HTMLButtonElement>(
+			"#collapse-process-rows",
+		);
+		const expand = container.querySelector<HTMLButtonElement>(
+			"#expand-process-rows",
+		);
+		expect(collapse?.getAttribute("aria-label")).toBe(
+			"Collapse all process rows",
+		);
+		expect(expand?.getAttribute("aria-label")).toBe("Expand all process rows");
+
+		await act(async () => collapse?.click());
+		expect(onCollapseProcessRows).toHaveBeenCalledOnce();
+		await act(async () => expand?.click());
+		expect(onExpandProcessRows).toHaveBeenCalledOnce();
+	});
+
+	it("hides the controls when the host provides no handlers", async () => {
+		await act(async () => {
+			root.render(<AgentHeader status="completed" title="S" />);
+		});
+		expect(container.querySelector("#collapse-process-rows")).toBeNull();
+		expect(container.querySelector("#expand-process-rows")).toBeNull();
+	});
+});

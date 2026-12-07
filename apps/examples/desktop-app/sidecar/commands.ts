@@ -3153,11 +3153,31 @@ export async function handleCommand(
 		const providerId = String(args?.provider ?? "").trim();
 		const manager = new ProviderSettingsManager();
 		await ensureCustomProvidersLoaded(manager);
+		const rawMetadata =
+			args?.model_metadata && typeof args.model_metadata === "object"
+				? (args.model_metadata as Record<string, unknown>)
+				: undefined;
+		const modelContextWindows: Record<string, number> = {};
+		for (const [modelId, value] of Object.entries(rawMetadata ?? {})) {
+			const contextWindow =
+				typeof value === "number"
+					? value
+					: typeof (value as { contextWindow?: unknown })?.contextWindow ===
+						  "number"
+						? (value as { contextWindow: number }).contextWindow
+						: undefined;
+			if (typeof contextWindow === "number" && contextWindow > 0) {
+				modelContextWindows[modelId] = contextWindow;
+			}
+		}
 		return await updateLocalProvider(manager, {
 			providerId,
 			models: Array.isArray(args?.models)
 				? (args.models as string[])
 				: undefined,
+			...(Object.keys(modelContextWindows).length > 0
+				? { modelContextWindows }
+				: {}),
 		});
 	}
 	if (command === "run_provider_oauth_login") {

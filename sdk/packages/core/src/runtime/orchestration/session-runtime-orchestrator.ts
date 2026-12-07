@@ -74,6 +74,7 @@ import {
 	ToolResultCache,
 } from "../../session/services/tool-result-cache";
 import { ConversationStore } from "../../session/stores/conversation-store";
+import type { ProviderConfig } from "../../types/provider-settings";
 import {
 	agentMessagesToMessages,
 	agentMessagesToMessagesWithMetadata,
@@ -1637,13 +1638,29 @@ async function buildUserTurnContent(
 	return buildInitialUserContent(userMessage, userImages, userFiles, loader);
 }
 
+function readPositiveInteger(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0
+		? Math.floor(value)
+		: undefined;
+}
+
 function tryGetModelInfo(config: AgentConfig): ModelInfo | undefined {
-	if (config.knownModels?.[config.modelId]) {
-		return config.knownModels[config.modelId];
+	const modelInfo =
+		config.knownModels?.[config.modelId] ??
+		resolveKnownModelsFromConfig(config)?.[config.modelId];
+	// Apply the caller-configured input limit the same way
+	// `resolveKnownModelsFromConfig` layers it onto the request model, so the
+	// compaction budget is measured against the window the request will use.
+	const configuredContextWindow = readPositiveInteger(
+		(config.providerConfig as ProviderConfig | undefined)?.maxInputTokens,
+	);
+	if (configuredContextWindow === undefined) {
+		return modelInfo;
 	}
-	const resolvedKnownModels = resolveKnownModelsFromConfig(config);
-	if (resolvedKnownModels?.[config.modelId]) {
-		return resolvedKnownModels[config.modelId];
-	}
-	return undefined;
+	return {
+		...(modelInfo ?? { id: config.modelId }),
+		contextWindow: configuredContextWindow,
+		maxInputTokens: configuredContextWindow,
+		id: config.modelId,
+	};
 }

@@ -766,13 +766,28 @@ describe("AgentRuntime", () => {
 
 	it.each([
 		"error",
-		"content-filter",
 		"aborted",
 	] as const)("does not run unknown-finish continuation for %s", async (reason) => {
 		const model = new ScriptedModel([() => [{ type: "finish", reason }]]);
 		const result = await new AgentRuntime({ model }).run("Hi");
 		expect(result.status).not.toBe("completed");
 		expect(model.requests).toHaveLength(1);
+	});
+
+	it("does not run unknown-finish continuation for content-filter (bounded retry instead)", async () => {
+		vi.useFakeTimers();
+		try {
+			const filtered = () => [{ type: "finish", reason: "content-filter" }];
+			const model = new ScriptedModel([filtered, filtered, filtered]);
+			const running = new AgentRuntime({ model }).run("Hi");
+			await vi.runAllTimersAsync();
+			const result = await running;
+			expect(result.status).not.toBe("completed");
+			// Initial attempt + CONTENT_FILTER_RETRY_LIMIT delayed retries.
+			expect(model.requests).toHaveLength(3);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it.each<{ content: string; events: AgentModelEvent[] }>([
@@ -1193,7 +1208,14 @@ describe("AgentRuntime", () => {
 				{ type: "text-delta", text: "truncated..." },
 				{ type: "finish", reason: "max-tokens" },
 			],
-			() => [{ type: "finish", reason: "error", error: "stream dropped" }],
+			() => [
+				{
+					type: "finish",
+					reason: "error",
+					error: "stream dropped",
+					errorRetryable: false,
+				},
+			],
 		]);
 		const compactedMessages: AgentMessage[] = [
 			{ role: "user", content: [{ type: "text", text: "compacted" }] },
@@ -1558,7 +1580,14 @@ describe("AgentRuntime", () => {
 
 	it("does not persist an empty assistant message when the model stream fails", async () => {
 		const model = new ScriptedModel([
-			() => [{ type: "finish", reason: "error", error: "upstream failed" }],
+			() => [
+				{
+					type: "finish",
+					reason: "error",
+					error: "upstream failed",
+					errorRetryable: false,
+				},
+			],
 		]);
 		const addedMessages: AgentMessage[] = [];
 		const runtime = new AgentRuntime({ model });
@@ -1673,6 +1702,7 @@ describe("AgentRuntime", () => {
 					type: "finish",
 					reason: "error",
 					error: "fetch failed: socket closed",
+					errorRetryable: false,
 				},
 			],
 		]);
@@ -1689,16 +1719,26 @@ describe("AgentRuntime", () => {
 	it("retries a transient provider error with backoff before failing", async () => {
 		vi.useFakeTimers();
 		try {
-			// Initial attempt + 3 retries = 4 requests, all failing transiently.
-			const model = new ScriptedModel(
-				Array.from({ length: 4 }, () => () => [
+			// Initial attempt + 3 turn-level retries = 4 requests failing
+			// transiently, then the run-level recovery re-issues once and the
+			// boundary marks that attempt non-retryable, ending the run.
+			const model = new ScriptedModel([
+				...Array.from({ length: 4 }, () => () => [
 					{
 						type: "finish" as const,
 						reason: "error" as const,
 						error: "Provider returned error",
 					},
 				]),
-			);
+				() => [
+					{
+						type: "finish" as const,
+						reason: "error" as const,
+						error: "Provider returned error",
+						errorRetryable: false,
+					},
+				],
+			]);
 			const runtime = new AgentRuntime({ model });
 
 			const runPromise = runtime.run("Hi");
@@ -1707,7 +1747,93 @@ describe("AgentRuntime", () => {
 
 			expect(result.status).toBe("failed");
 			expect(result.error?.message).toBe("Provider returned error");
-			expect(model.requests).toHaveLength(4);
+			expect(model.requests).toHaveLength(5);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("recovers an empty stream-error turn at the run level instead of failing", async () => {
+		vi.useFakeTimers();
+		try {
+			// All turn-level retries exhausted (4 transient failures), then the
+			// run-level recovery re-issues and the endpoint recovers.
+			const model = new ScriptedModel([
+				...Array.from({ length: 4 }, () => () => [
+					{
+						type: "finish" as const,
+						reason: "error" as const,
+						error: "Response stream ended without a finish reason.",
+					},
+				]),
+				() => [
+					{ type: "text-delta" as const, text: "recovered" },
+					{ type: "finish" as const, reason: "stop" as const },
+				],
+			]);
+			const runtime = new AgentRuntime({ model });
+			const noticeKinds: string[] = [];
+			runtime.subscribe((event) => {
+				if (
+					event.type === "status-notice" &&
+					typeof event.metadata?.kind === "string"
+				) {
+					noticeKinds.push(event.metadata.kind);
+				}
+			});
+
+			const runPromise = runtime.run("Hi");
+			await vi.runAllTimersAsync();
+			const result = await runPromise;
+
+			expect(result.status).toBe("completed");
+			expect(result.outputText).toBe("recovered");
+			// 4 transient failures + 1 recovered re-issue.
+			expect(model.requests).toHaveLength(5);
+			expect(noticeKinds).toContain("stream_error_recovery");
+			// The re-issue is the unchanged prompt: no nudge, no persisted empty
+			// assistant message, transcript stays user → assistant.
+			expect(model.requests[4]?.messages).toEqual(model.requests[0]?.messages);
+			expect(result.messages.map((message) => message.role)).toEqual([
+				"user",
+				"assistant",
+			]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("fails with the original error once the stream-error recovery budget is exhausted", async () => {
+		vi.useFakeTimers();
+		try {
+			// Every attempt fails transiently far beyond the cumulative budget
+			// (backoff sums: 5s + 10s + 20s + 30s×N capped at 15 minutes).
+			const failing = () => [
+				{
+					type: "finish" as const,
+					reason: "error" as const,
+					error: "Response stream ended without a finish reason.",
+				},
+			];
+			const model = new ScriptedModel(
+				Array.from({ length: 132 }, () => failing),
+			);
+			const runtime = new AgentRuntime({ model });
+
+			const runPromise = runtime.run("Hi");
+			await vi.runAllTimersAsync();
+			const result = await runPromise;
+
+			expect(result.status).toBe("failed");
+			expect(result.error?.message).toBe(
+				"Response stream ended without a finish reason.",
+			);
+			// Budget arithmetic: 31 run-level recoveries fit in the 900s budget
+			// (5+10+20+30×28), each recovery re-enters the 4-request turn-level
+			// retry cycle, so the run stops after ~128 requests — well within the
+			// 132 scripted steps, proving the budget (not the script) ended it.
+			expect(model.requests.length).toBeGreaterThan(100);
+			expect(model.requests.length).toBeLessThan(132);
 		} finally {
 			vi.useRealTimers();
 		}
@@ -1765,6 +1891,9 @@ describe("AgentRuntime", () => {
 	});
 
 	it("does not retry when the failed attempt already streamed visible output", async () => {
+		// In-turn and run-level recovery are both skipped for a
+		// boundary-declared non-retryable failure: the partial output stays
+		// recorded so the user sees what arrived before the failure.
 		const model = new ScriptedModel([
 			() => [
 				{ type: "text-delta", text: "partial answer" },
@@ -1772,6 +1901,7 @@ describe("AgentRuntime", () => {
 					type: "finish",
 					reason: "error",
 					error: "Provider returned error",
+					errorRetryable: false,
 				},
 			],
 		]);
@@ -1782,6 +1912,67 @@ describe("AgentRuntime", () => {
 		expect(result.status).toBe("failed");
 		expect(result.error?.message).toBe("Provider returned error");
 		expect(model.requests).toHaveLength(1);
+	});
+
+	it("recovers a mid-stream failure that already streamed partial content by re-issuing cleanly", async () => {
+		vi.useFakeTimers();
+		try {
+			// The endpoint streams a fragment (the first chunk it managed to
+			// send) before the stream dies with no finish reason — the shape
+			// seen in the wild from Gemini-backed OpenAI-compatible relays.
+			const model = new ScriptedModel([
+				() => [
+					{
+						type: "text-delta" as const,
+						text: "I will analyze this problem by first",
+					},
+					{
+						type: "finish" as const,
+						reason: "error" as const,
+						error: "Response stream ended without a finish reason.",
+					},
+				],
+				() => [
+					{
+						type: "text-delta" as const,
+						text: "full answer",
+					},
+					{ type: "finish" as const, reason: "stop" as const },
+				],
+			]);
+			const runtime = new AgentRuntime({ model });
+			const noticeKinds: string[] = [];
+			runtime.subscribe((event) => {
+				if (
+					event.type === "status-notice" &&
+					typeof event.metadata?.kind === "string"
+				) {
+					noticeKinds.push(event.metadata.kind);
+				}
+			});
+
+			const runPromise = runtime.run("Hi");
+			await vi.runAllTimersAsync();
+			const result = await runPromise;
+
+			expect(result.status).toBe("completed");
+			expect(result.outputText).toBe("full answer");
+			expect(model.requests).toHaveLength(2);
+			expect(noticeKinds).toContain("stream_error_recovery");
+			// The fragment is discarded, not recorded: the transcript carries
+			// only the user prompt and the recovered assistant answer.
+			expect(result.messages.map((message) => message.role)).toEqual([
+				"user",
+				"assistant",
+			]);
+			expect(result.messages.at(-1)?.content).toEqual([
+				{ type: "text", text: "full answer" },
+			]);
+			// The re-issue is the unchanged prompt.
+			expect(model.requests[1]?.messages).toEqual(model.requests[0]?.messages);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("does not retry when the failed attempt ran a provider-executed tool", async () => {
@@ -4334,7 +4525,14 @@ describe("AgentRuntime", () => {
 				},
 				{ type: "finish", reason: "tool-calls" },
 			],
-			() => [{ type: "finish", reason: "error", error: "model failed" }],
+			() => [
+				{
+					type: "finish",
+					reason: "error",
+					error: "model failed",
+					errorRetryable: false,
+				},
+			],
 		]);
 		const runtime = new AgentRuntime({
 			model,
@@ -4540,6 +4738,7 @@ describe("AgentRuntime sdk.error reporting", () => {
 					reason: "error",
 					error: "Upstream returned HTTP 429",
 					errorReported: true,
+					errorRetryable: false,
 				},
 			],
 		]);
@@ -4566,6 +4765,7 @@ describe("AgentRuntime sdk.error reporting", () => {
 					type: "finish",
 					reason: "error",
 					error: "backend unavailable",
+					errorRetryable: false,
 				},
 			],
 		]);
@@ -4619,16 +4819,66 @@ describe("AgentRuntime sdk.error reporting", () => {
 	});
 
 	it("tells the user a filtered turn will not succeed on retry", async () => {
-		const model = new ScriptedModel([
-			() => [{ type: "finish", reason: "content-filter" }],
-		]);
-		const runtime = new AgentRuntime({ model });
+		vi.useFakeTimers();
+		try {
+			const filtered = () => [{ type: "finish", reason: "content-filter" }];
+			// Initial attempt + CONTENT_FILTER_RETRY_LIMIT retries all filtered.
+			const model = new ScriptedModel([filtered, filtered, filtered]);
+			const runtime = new AgentRuntime({ model });
 
-		const result = await runtime.run("Hi");
+			const running = runtime.run("Hi");
+			await vi.runAllTimersAsync();
+			const result = await running;
 
-		expect(result.status).toBe("failed");
-		expect(result.error?.message).toContain("blocked by a content filter");
-		expect(result.error?.message).not.toBe("Model returned empty response");
+			expect(result.status).toBe("failed");
+			expect(result.error?.message).toContain("blocked by a content filter");
+			expect(result.error?.message).not.toBe("Model returned empty response");
+			expect(model.requests).toHaveLength(3);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("silently re-issues a filtered turn unchanged and recovers", async () => {
+		vi.useFakeTimers();
+		try {
+			const model = new ScriptedModel([
+				() => [{ type: "finish", reason: "content-filter" }],
+				() => [
+					{ type: "text-delta", text: "recovered" },
+					{ type: "finish", reason: "stop" },
+				],
+			]);
+			const runtime = new AgentRuntime({ model });
+			const events: AgentRuntimeEvent[] = [];
+			runtime.subscribe((event) => events.push(event));
+
+			const running = runtime.run("Hi");
+			await vi.runAllTimersAsync();
+			const result = await running;
+
+			expect(result.status).toBe("completed");
+			expect(result.outputText).toBe("recovered");
+			expect(model.requests).toHaveLength(2);
+			// The retry is the identical prompt: no nudge injected, no empty
+			// assistant message persisted, transcript stays user → assistant.
+			expect(model.requests[1]?.messages).toEqual(model.requests[0]?.messages);
+			expect(result.messages.map((message) => message.role)).toEqual([
+				"user",
+				"assistant",
+			]);
+			// A visible notice explains the wait instead of a silent hang.
+			expect(events).toContainEqual(
+				expect.objectContaining({
+					type: "status-notice",
+					metadata: expect.objectContaining({
+						kind: "content_filter_retry",
+					}),
+				}),
+			);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("does not attribute a failed turn to the previous turn's finish reason", async () => {
@@ -4863,20 +5113,28 @@ describe("AgentRuntime sdk.error reporting", () => {
 	});
 
 	it("attributes a filtered empty turn to content-filter rather than stop", async () => {
-		const { telemetry, capture } = createTelemetryMock();
-		const model = new ScriptedModel([
-			() => [{ type: "finish", reason: "content-filter" }],
-		]);
-		const runtime = new AgentRuntime({ model, telemetry });
+		vi.useFakeTimers();
+		try {
+			const { telemetry, capture } = createTelemetryMock();
+			const filtered = () => [{ type: "finish", reason: "content-filter" }];
+			// Initial attempt + CONTENT_FILTER_RETRY_LIMIT retries all filtered.
+			const model = new ScriptedModel([filtered, filtered, filtered]);
+			const runtime = new AgentRuntime({ model, telemetry });
 
-		const result = await runtime.run("Hi");
+			const running = runtime.run("Hi");
+			await vi.runAllTimersAsync();
+			const result = await running;
 
-		expect(result.status).toBe("failed");
-		const events = sdkErrorEvents(capture);
-		expect(events).toHaveLength(1);
-		expect(events[0]?.properties).toMatchObject({
-			operation: "agent.run",
-			finishReason: "content-filter",
-		});
+			expect(result.status).toBe("failed");
+			const events = sdkErrorEvents(capture);
+			expect(events).toHaveLength(1);
+			expect(events[0]?.properties).toMatchObject({
+				operation: "agent.run",
+				finishReason: "content-filter",
+			});
+			expect(model.requests).toHaveLength(3);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

@@ -163,6 +163,27 @@ describe("usePromptDraft", () => {
 		expect(current.promptDraft.value).toBe("Newer draft");
 	});
 
+	it("recovers a sent prompt after a session switch when the composer cleared first", async () => {
+		// Mirrors the production send order: the composer blanks its own copy
+		// (echoing "" through handlePromptInputChange) before page hands the
+		// real text to clearPromptForSend. Reading the ref would see ""; the
+		// passed text must be what gets parked.
+		await navigate();
+		act(() => current.handlePromptInputChange("Long prompt just typed"));
+		act(() => current.handlePromptInputChange(""));
+		let restore!: (value: string) => boolean;
+		act(() => {
+			restore = current.clearPromptForSend("Long prompt just typed");
+		});
+		// The user switches sessions while the send is still in flight.
+		await openSession();
+		// The late failure cannot reach the unmounted pane, but the parked
+		// text survives in the shared cache for when the thread reopens.
+		act(() => expect(restore("Long prompt just typed")).toBe(false));
+		await navigate({ type: "back" });
+		expect(current.promptDraft.value).toBe("Long prompt just typed");
+	});
+
 	it("does not recreate a deleted thread's draft after a late send failure", async () => {
 		await navigate();
 		let send!: ReturnType<typeof pendingSend>;

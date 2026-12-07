@@ -35,6 +35,8 @@ export const ChatSessionConfigSchema = z.object({
 	autoApproveTools: z.boolean().optional(),
 	missionStepInterval: z.number().int().positive().optional(),
 	missionTimeIntervalMs: z.number().int().positive().optional(),
+	/** Per-conversation context window budget; null resets to the model catalog. */
+	contextWindow: z.number().int().positive().nullable().optional(),
 });
 
 export const ChatSessionStatusSchema = z.enum([

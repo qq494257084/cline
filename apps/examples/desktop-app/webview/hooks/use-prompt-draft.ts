@@ -45,8 +45,20 @@ export function usePromptDraft(drafts: Map<string, string>, threadId: string) {
 		},
 		[handlePromptInputChange],
 	);
-	const clearPromptForSend = useCallback(() => {
+	const clearPromptForSend = useCallback((sentText?: string) => {
+		// The composer clears its own text (echoing an empty value through
+		// handlePromptInputChange) before this runs, so promptInputRef is
+		// already "" here. Park the caller-supplied sent text instead; fall
+		// back to the ref only when no text is passed.
+		const sent = sentText ?? promptInputRef.current;
 		setPromptInput("");
+		// Park the submitted text in the draft cache while the send is in
+		// flight. A failed send that can no longer reach this (possibly
+		// unmounted) pane still leaves the text here, so reopening the thread
+		// restores it; confirmPromptSent removes it once the runtime took it.
+		if (sent) {
+			drafts.set(threadId, sent);
+		}
 		const revision = revisionRef.current;
 		return (value: string): boolean => {
 			if (
@@ -59,7 +71,15 @@ export function usePromptDraft(drafts: Map<string, string>, threadId: string) {
 			setPromptInput(value);
 			return true;
 		};
-	}, [setPromptInput]);
+	}, [drafts, setPromptInput, threadId]);
+	const confirmPromptSent = useCallback(
+		(sent: string) => {
+			if (sent && drafts.get(threadId) === sent) {
+				drafts.delete(threadId);
+			}
+		},
+		[drafts, threadId],
+	);
 
 	return {
 		promptInputRef,
@@ -67,5 +87,6 @@ export function usePromptDraft(drafts: Map<string, string>, threadId: string) {
 		setPromptInput,
 		handlePromptInputChange,
 		clearPromptForSend,
+		confirmPromptSent,
 	};
 }

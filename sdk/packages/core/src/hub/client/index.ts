@@ -16,6 +16,10 @@ import {
 	SESSION_NOT_FOUND_ERROR_CODE,
 	SessionNotFoundError,
 } from "../../runtime/host/runtime-host";
+import {
+	decodeHubTransportFrame,
+	encodeHubTransportFrame,
+} from "../frame-codec";
 import { ensureDetachedHubServer } from "../daemon";
 import {
 	clearHubDiscovery,
@@ -58,7 +62,7 @@ function resolveDefaultHubOwnerContext(): HubOwnerContext {
 
 type WebSocketLike = {
 	readyState: number;
-	send(data: string): void;
+	send(data: string | Uint8Array): void;
 	close(): void;
 	addEventListener(type: string, listener: (...args: unknown[]) => void): void;
 };
@@ -76,30 +80,6 @@ function getWebSocketCtor(): WebSocketCtor {
 		);
 	}
 	return ctor;
-}
-
-function decodeSocketData(data: unknown): string {
-	if (typeof data === "string") {
-		return data;
-	}
-	if (data instanceof Uint8Array) {
-		return Buffer.from(data).toString();
-	}
-	if (data instanceof ArrayBuffer) {
-		return Buffer.from(data).toString();
-	}
-	if (Array.isArray(data)) {
-		return Buffer.concat(data.map((chunk) => Buffer.from(chunk))).toString();
-	}
-	if (
-		data &&
-		typeof data === "object" &&
-		"data" in data &&
-		typeof (data as { data?: unknown }).data !== "undefined"
-	) {
-		return decodeSocketData((data as { data?: unknown }).data);
-	}
-	return String(data);
 }
 
 function decodeCloseReason(reason: unknown): string {
@@ -637,7 +617,7 @@ export class NodeHubClient {
 		});
 
 		socket.addEventListener("message", (data: unknown) => {
-			this.handleFrame(JSON.parse(decodeSocketData(data)) as HubTransportFrame);
+			this.handleFrame(decodeHubTransportFrame(data));
 		});
 		socket.addEventListener("close", (event: unknown) => {
 			if (this.socket !== socket) {
@@ -940,7 +920,9 @@ export class NodeHubClient {
 			}
 			throw this.lastCloseError;
 		}
-		this.socket.send(JSON.stringify(frame));
+		// Gzip-compressed binary frames keep oversized commands under the
+		// WebSocket message limit (see frame-codec).
+		this.socket.send(encodeHubTransportFrame(frame));
 	}
 
 	private sendSubscriptionFrame(

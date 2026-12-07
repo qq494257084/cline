@@ -39,6 +39,11 @@ import {
 import { ChatInputBar } from "@/components/views/chat/chat-input-bar";
 import { ChatMessages } from "@/components/views/chat/chat-messages";
 import { EnvironmentSelector } from "@/components/views/chat/environment-selector";
+import { isSystemSteeringMessage } from "@/components/views/chat/messages/group-messages";
+import {
+	type ProcessRowsCollapseCommand,
+	ProcessRowsCollapseProvider,
+} from "@/components/views/chat/messages/process-rows-collapse";
 import { RemoteDirectoryPicker } from "@/components/views/chat/remote-directory-picker";
 import { WelcomeScreen } from "@/components/views/chat/welcome-chat";
 import { WelcomeSetupNotice } from "@/components/views/chat/welcome-setup-notice";
@@ -56,7 +61,10 @@ import { WorkspaceProvider } from "@/contexts/workspace-context";
 import { getInitialChatConfig } from "@/hooks/chat-session/constants";
 import type { ProcessContext } from "@/hooks/chat-session/types";
 import { checkForUpdateAndNotify, useAppUpdate } from "@/hooks/use-app-update";
-import { useChatSession } from "@/hooks/use-chat-session";
+import {
+	type LiveSessionCache,
+	useChatSession,
+} from "@/hooks/use-chat-session";
 import { usePendingAttachments } from "@/hooks/use-pending-attachments";
 import { usePromptDraft } from "@/hooks/use-prompt-draft";
 import { useSessionAgents } from "@/hooks/use-session-agents";
@@ -77,7 +85,11 @@ import {
 	type DesktopAppView,
 	desktopAppReducer,
 } from "@/lib/desktop-app-state";
-import { desktopClient, openExternalUrl } from "@/lib/desktop-client";
+import {
+	desktopClient,
+	openExternalUrl,
+	writeDesktopDebugLog,
+} from "@/lib/desktop-client";
 import { watchDesktopNotifications } from "@/lib/desktop-notifications";
 import {
 	subscribeToDesktopActions,
@@ -119,6 +131,10 @@ import {
 	buildSessionAgentActivity,
 	mergeAgentActivity,
 } from "@/lib/session-agents";
+import {
+	readSessionContextWindow,
+	writeSessionContextWindow,
+} from "@/lib/session-context-window";
 import {
 	getSessionMetadataTitle,
 	type SessionHistoryItem,
@@ -302,6 +318,18 @@ export default function Home() {
 	const [initialThreadId] = useState(makeThreadId);
 	// Outlive keyed chat panes without re-rendering the app on every keystroke.
 	const { current: promptDrafts } = useRef(new Map<string, string>());
+	// Outlives keyed chat panes so a typed custom answer to a pending question
+	// survives switching away to another session and back.
+	const { current: askAnswerDrafts } = useRef(new Map<string, string>());
+	// Outlives keyed chat panes so a session's in-flight turn (optimistic
+	// bubble + busy status, not yet persisted) survives switching away and back.
+	const { current: liveSessionCache } = useRef<LiveSessionCache>({
+		messagesBySession: {},
+		statusBySession: {},
+		outstandingBySession: {},
+		queuedBubblesBySession: {},
+		queueEntriesBySession: {},
+	});
 	const [appState, dispatchApp] = useReducer(
 		desktopAppReducer<SettingsSection>,
 		initialThreadId,
@@ -988,6 +1016,8 @@ export default function Home() {
 											}
 											initialPromptDraft={activeThread.initialPromptDraft}
 											promptDrafts={promptDrafts}
+											askAnswerDrafts={askAnswerDrafts}
+											liveSessionCache={liveSessionCache}
 											knownWorkspacePaths={historyWorkspacePaths}
 											onInitialPromptDraftConsumed={
 												handleInitialPromptDraftConsumed
@@ -1106,6 +1136,8 @@ let workspacesLoadedOnce = false;
 function ChatThreadPane({
 	threadId,
 	promptDrafts,
+	askAnswerDrafts,
+	liveSessionCache,
 	environmentId,
 	environmentProfiles,
 	environmentProfilesLoading,
@@ -1131,6 +1163,8 @@ function ChatThreadPane({
 }: {
 	threadId: string;
 	promptDrafts: Map<string, string>;
+	askAnswerDrafts: Map<string, string>;
+	liveSessionCache: LiveSessionCache;
 	environmentId: string;
 	environmentProfiles: RemoteEnvironmentProfile[];
 	environmentProfilesLoading: boolean;
@@ -1197,7 +1231,7 @@ function ChatThreadPane({
 		reset,
 		abort,
 		hydrateSession,
-	} = useChatSession(environmentId);
+	} = useChatSession(environmentId, liveSessionCache);
 	// Bind the runtime session to the thread so deleting it elsewhere (e.g.
 	// the sidebar) can close this pane even when it was not opened from history.
 	useEffect(() => {
@@ -1207,6 +1241,7 @@ function ChatThreadPane({
 	}, [onThreadStarted, sessionId, threadId]);
 	const {
 		clearPromptForSend,
+		confirmPromptSent,
 		promptDraft,
 		setPromptInput,
 		handlePromptInputChange,
@@ -1226,6 +1261,25 @@ function ChatThreadPane({
 	const [dismissedHistorySessionId, setDismissedHistorySessionId] = useState<
 		string | null
 	>(null);
+	// Bulk collapse/expand for the transcript's process rows (tool calls,
+	// thinking traces, work summaries). Each header action bumps `version` so
+	// rows react even when `collapsed` repeats a previously seen value. Starts
+	// collapsed, so "only the newest row stays auto-expanded" holds from the
+	// first message without the reader having to press the button.
+	const [processRowsCollapse, setProcessRowsCollapse] =
+		useState<ProcessRowsCollapseCommand>({ collapsed: true, version: 0 });
+	const collapseProcessRows = useCallback(() => {
+		setProcessRowsCollapse((prev) => ({
+			collapsed: true,
+			version: prev.version + 1,
+		}));
+	}, []);
+	const expandProcessRows = useCallback(() => {
+		setProcessRowsCollapse((prev) => ({
+			collapsed: false,
+			version: prev.version + 1,
+		}));
+	}, []);
 	// Branch name, "no-git" once the folder is confirmed to not be a git
 	// repository, or null while branch discovery is pending.
 	const [gitBranch, setGitBranch] = useState<string | null>(null);
@@ -1514,6 +1568,54 @@ function ChatThreadPane({
 
 	const modelContextWindow =
 		providerModelContextWindows[config.provider.trim()]?.[config.model.trim()];
+
+	// A per-conversation context window budget. It rides on the session config
+	// so the sidecar can push it into the live runtime, and it is remembered per
+	// session id (a not-yet-started thread keeps its choice in a ref and adopts
+	// the id as soon as the session exists).
+	const contextWindowSessionKey =
+		sessionId ?? historySession?.sessionId ?? null;
+	const [contextWindowOverride, setContextWindowOverride] = useState<
+		number | null | undefined
+	>(undefined);
+	const pendingContextWindowRef = useRef<number | null | undefined>(undefined);
+	const contextWindowScopeRef = useRef<string | null | undefined>(undefined);
+	useEffect(() => {
+		if (contextWindowScopeRef.current === contextWindowSessionKey) {
+			return;
+		}
+		contextWindowScopeRef.current = contextWindowSessionKey;
+		const pending = pendingContextWindowRef.current;
+		pendingContextWindowRef.current = undefined;
+		if (!contextWindowSessionKey) {
+			setContextWindowOverride(pending);
+			return;
+		}
+		const stored = readSessionContextWindow(contextWindowSessionKey);
+		if (stored === undefined && pending !== undefined) {
+			writeSessionContextWindow(contextWindowSessionKey, pending);
+			setContextWindowOverride(pending);
+			return;
+		}
+		setContextWindowOverride(stored);
+	}, [contextWindowSessionKey]);
+	useEffect(() => {
+		if (config.contextWindow === contextWindowOverride) {
+			return;
+		}
+		setConfig((prev) => ({ ...prev, contextWindow: contextWindowOverride }));
+	}, [config.contextWindow, contextWindowOverride, setConfig]);
+	const handleContextWindowOverrideChange = useCallback(
+		(tokens: number | null) => {
+			if (contextWindowSessionKey) {
+				writeSessionContextWindow(contextWindowSessionKey, tokens);
+			} else {
+				pendingContextWindowRef.current = tokens;
+			}
+			setContextWindowOverride(tokens);
+		},
+		[contextWindowSessionKey],
+	);
 
 	useEffect(() => {
 		const selected = providerCredentials[config.provider];
@@ -1930,10 +2032,11 @@ function ChatThreadPane({
 				return;
 			}
 			onThreadStarted?.(threadId);
-			// Also clear the injected draft: the composer cleared its local copy,
-			// but a stale non-empty draft would repopulate the input if the
-			// composer remounts (e.g. a transport blip re-showing the loader).
-			const restorePrompt = clearPromptForSend();
+			// Park the exact text being sent (the composer has already blanked
+			// its own copy), so a failed send that lands after this pane
+			// unmounts—e.g. the user switched sessions while the send was in
+			// flight—can still recover the text when the thread is reopened.
+			const restorePrompt = clearPromptForSend(trimmed);
 			const toSend = [...pendingAttachments];
 			setPendingAttachments([]);
 			const promptTaken = await sendPrompt(trimmed, toSend, {
@@ -1942,13 +2045,32 @@ function ChatThreadPane({
 			// The prompt never reached the runtime (e.g. the provider connection
 			// failed): hand it back so the user can fix the provider and resend
 			// without retyping, but only if this pane still owns the unchanged draft.
-			if (!promptTaken && restorePrompt(trimmed)) {
+			if (promptTaken) {
+				confirmPromptSent(trimmed);
+			}
+			const restored = !promptTaken && restorePrompt(trimmed);
+			if (restored) {
 				handleAttachFiles(toSend);
 			}
+			writeDesktopDebugLog({
+				scope: "prompt-send",
+				level: promptTaken || restored ? "info" : "error",
+				message: "Composer send settled",
+				timestamp: new Date().toISOString(),
+				metadata: {
+					threadId,
+					sessionId,
+					promptTaken,
+					restored,
+					promptLength: trimmed.length,
+					prompt: trimmed,
+				},
+			});
 		},
 		[
 			clearPromptForSend,
 			config.repoUrl,
+			confirmPromptSent,
 			handleAttachFiles,
 			isCloudSession,
 			isNewThread,
@@ -1961,6 +2083,20 @@ function ChatThreadPane({
 			workIn,
 		],
 	);
+
+	// Manual retry for a failed turn: resends the newest user prompt unchanged,
+	// which re-issues the failed run over the same transcript context. The
+	// runtime's silent content-filter retries already ran by the time the
+	// error lands in the transcript; this is the explicit escape hatch.
+	const handleRetryLastPrompt = useCallback(() => {
+		for (let index = messages.length - 1; index >= 0; index--) {
+			const message = messages[index];
+			if (message.role === "user" && !isSystemSteeringMessage(message)) {
+				void handleSend(message.content);
+				return;
+			}
+		}
+	}, [handleSend, messages]);
 
 	const handleReasoningChange = useCallback(
 		(next: Pick<ChatSessionConfig, "thinking" | "reasoningEffort">) => {
@@ -2559,6 +2695,8 @@ function ChatThreadPane({
 			repoUrl={config.repoUrl}
 			model={config.model}
 			modelContextWindow={modelContextWindow}
+			contextWindowOverride={contextWindowOverride ?? undefined}
+			onContextWindowOverrideChange={handleContextWindowOverrideChange}
 			mode={config.mode}
 			promptsInQueue={promptsInQueue}
 			promptDraft={promptDraft}
@@ -2605,6 +2743,8 @@ function ChatThreadPane({
 								onOpenAgentSession={onOpenAgentSession}
 								onOpenParentSession={onOpenAgentSession}
 								parentSession={hideDeletedSessionUi ? undefined : parentSession}
+								onCollapseProcessRows={collapseProcessRows}
+								onExpandProcessRows={expandProcessRows}
 								canEditTitle={Boolean(activeSessionForTitle)}
 								canDeleteSession={Boolean(activeSessionToDelete)}
 								deletingSession={deletingSession}
@@ -2636,48 +2776,54 @@ function ChatThreadPane({
 								onClose={() => setShowDiffView(false)}
 							/>
 						) : (
-							<ChatMessages
-								onAnswerAskQuestion={handleAnswerAskQuestion}
-								onApproveToolApproval={handleApproveToolApproval}
-								onRejectToolApproval={handleRejectToolApproval}
-								chatTransportState={chatTransportState}
-								activityLabel={activityLabel}
-								error={cloudSessionError?.message ?? displayedError}
-								errorAction={
-									cloudConnectUrl
-										? {
-												label: "Connect GitHub",
-												onClick: () => openGitHubConnect(cloudConnectUrl),
-											}
-										: undefined
-								}
-								importedFromTool={importedFromTool}
-								messages={displayedMessages}
-								onEditMessage={isCloudSession ? undefined : handleEditMessage}
-								onRestoreCheckpoint={
-									isCloudSession ? undefined : handleRestoreCheckpoint
-								}
-								onForkSession={isCloudSession ? undefined : handleForkSession}
-								onProceedWhileRunning={
-									isCloudSession ? undefined : proceedWhileRunning
-								}
-								startingLabel={
-									isProvisioningCloudSession
-										? provisioningPhase
-										: isCloudSession && !displayedSessionId
-											? provisioningPhase
+							<ProcessRowsCollapseProvider value={processRowsCollapse}>
+								<ChatMessages
+									onAnswerAskQuestion={handleAnswerAskQuestion}
+									onApproveToolApproval={handleApproveToolApproval}
+									onRejectToolApproval={handleRejectToolApproval}
+									chatTransportState={chatTransportState}
+									activityLabel={activityLabel}
+									error={cloudSessionError?.message ?? displayedError}
+									errorAction={
+										cloudConnectUrl
+											? {
+													label: "Connect GitHub",
+													onClick: () => openGitHubConnect(cloudConnectUrl),
+												}
 											: undefined
-								}
-								onFixCredentials={handleFixCredentials}
-								pendingToolApprovals={pendingToolApprovals}
-								pendingAskQuestions={pendingAskQuestions}
-								sessionId={displayedSessionId}
-								streamingMessageId={activeAssistantMessageId}
-								isSessionSwitching={displayedIsSwitching}
-								status={
-									isProvisioningCloudSession ? "starting" : displayedStatus
-								}
-							/>
+									}
+									importedFromTool={importedFromTool}
+									messages={displayedMessages}
+									onEditMessage={isCloudSession ? undefined : handleEditMessage}
+									onRestoreCheckpoint={
+										isCloudSession ? undefined : handleRestoreCheckpoint
+									}
+									onForkSession={isCloudSession ? undefined : handleForkSession}
+									onProceedWhileRunning={
+										isCloudSession ? undefined : proceedWhileRunning
+									}
+									startingLabel={
+										isProvisioningCloudSession
+											? provisioningPhase
+											: isCloudSession && !displayedSessionId
+												? provisioningPhase
+												: undefined
+									}
+									onFixCredentials={handleFixCredentials}
+									onRetryLastPrompt={
+										isCloudSession ? undefined : handleRetryLastPrompt
+									}
+									pendingToolApprovals={pendingToolApprovals}
+									pendingAskQuestions={pendingAskQuestions}
+									askAnswerDrafts={askAnswerDrafts}
+									sessionId={displayedSessionId}
+									streamingMessageId={activeAssistantMessageId}
+									isSessionSwitching={displayedIsSwitching}
+									status={
+										isProvisioningCloudSession ? "starting" : displayedStatus
+									}
+								/>
+							</ProcessRowsCollapseProvider>
 						)
 					}
 					composer={composer}

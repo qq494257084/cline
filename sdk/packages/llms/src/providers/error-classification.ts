@@ -313,21 +313,14 @@ export function classifyProviderError(error: unknown): ProviderErrorClass {
  * too-early, rate limiting, and the 5xx server-failure family (incl. the
  * widely used 529 "overloaded"). This mirrors the AI SDK's own retry policy
  * and is the fallback only for errors that are not typed AI SDK instances;
- * typed errors defer to {@link APICallError.isRetryable}. Any other 4xx is the
- * caller's own request being rejected and must not be retried.
+ * typed errors defer to {@link APICallError.isRetryable}. Any other 4xx is
+ * treated as the caller's request being rejected and is not retried, while
+ * statusless failures default to retryable (see
+ * {@link isRetryableFromSignals}).
  */
 const RETRYABLE_STATUSES = new Set([
 	408, 409, 425, 429, 500, 502, 503, 504, 529,
 ]);
-
-/**
- * The sole message fallback. OpenRouter forwards an upstream failure mid-stream
- * as a bare "Provider returned error" string with no HTTP status and no typed
- * error to inspect, so there is nothing else to key on. Every other decision
- * comes from the AI SDK's typed `isRetryable` flag or the HTTP status — not
- * from matching free-form message text.
- */
-const PROVIDER_RETURNED_ERROR_PATTERN = /provider returned error/i;
 
 /**
  * Retryability taken from a real AI SDK error instance via its own typed
@@ -369,10 +362,19 @@ function isRetryableTypedError(
 /**
  * Structural retryability for a value that is not a typed AI SDK error: a
  * flattened message, a gateway-forwarded JSON payload, or the final attempt
- * inside a RetryError. HTTP status decides first; message text only for the
- * one documented statusless provider quirk.
+ * inside a RetryError. HTTP status decides first; everything without a
+ * visible non-transient status is retryable by default. The failure modes
+ * this layer must catch — streams that die without a finish reason,
+ * statusless gateway disconnects, bare transport errors — carry neither an
+ * HTTP status nor stable message text to key on, so message matching
+ * (the previous strategy) missed them and killed runs on first flake. The
+ * bounded attempt budget plus backoff carries the cost of retrying a
+ * deterministic failure, which then surfaces unchanged.
  */
 function isRetryableFromSignals(value: unknown): boolean {
+	if (value == null) {
+		return false;
+	}
 	const signals: ErrorSignals = {
 		messages: [],
 		statuses: new Set(),
@@ -406,10 +408,10 @@ function isRetryableFromSignals(value: unknown): boolean {
 	if (statuses.some((status) => status >= 400 && status < 500)) {
 		return false;
 	}
-	// No typed error and no status: the one provider quirk we special-case.
-	return signals.messages.some((message) =>
-		PROVIDER_RETURNED_ERROR_PATTERN.test(message),
-	);
+	// No typed error and no non-transient status: retried by default (see
+	// the function comment) — covers "stream ended without a finish reason",
+	// "Provider returned error", and every statusless transport failure.
+	return true;
 }
 
 /**
@@ -418,9 +420,10 @@ function isRetryableFromSignals(value: unknown): boolean {
  * (credential rejections, context-window overflow, other client-side 4xx
  * errors). Prefers the AI SDK's own typed `isRetryable` signal; for
  * non-instances (already-flattened messages or gateway-forwarded JSON) it
- * falls back to the HTTP status, and finally to the single documented
- * "Provider returned error" provider quirk. Accepts either a raw structured
- * error or a flattened message string.
+ * falls back to the HTTP status and then defaults to retryable — the
+ * statusless failures this must catch (streams ended without a finish
+ * reason, bare transport errors) carry no stable text to match. Accepts
+ * either a raw structured error or a flattened message string.
  */
 export function isRetryableProviderError(error: unknown): boolean {
 	// Prefer the AI SDK's own typed retryability signal.

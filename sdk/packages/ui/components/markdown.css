@@ -129,6 +129,18 @@
 :is(.markdown, .cline-markdown) [data-streamdown="inline-code"] {
 	padding: 0.1em 0.35em;
 	font-size: 0.8125rem;
+	color: rgb(209 154 102);
+}
+
+/*
+ * Code accent: inline code and unhighlighted (no-language) code blocks
+ * otherwise render with the body's default foreground, which reads as
+ * ordinary prose. The orange tint distinguishes code at a glance; Shiki
+ * token colors are inline styles, so syntax-highlighted blocks keep their
+ * per-token colors and only the plain fallback text picks this up.
+ */
+:is(.markdown, .cline-markdown) [data-streamdown="code-block-body"] code {
+	color: rgb(209 154 102);
 }
 
 /*

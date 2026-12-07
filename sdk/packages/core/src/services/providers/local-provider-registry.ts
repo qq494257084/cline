@@ -445,6 +445,15 @@ function registerCustomModels(
 	models: StoredProviderEntry["models"] | undefined,
 ): void {
 	const generatedModels = getGeneratedModelsForProvider(providerId);
+	// A manually-typed model id (Settings → Providers) carries no catalog metadata
+	// of its own, so the context-window indicator and compaction budgeting see a
+	// blank model. When the typed id matches a model already known to the built-in
+	// registry, inherit its contextWindow. The generated catalog is consulted first;
+	// the built-in collection covers providers that have no generated section (e.g.
+	// qwen, whose models are supplied by the built-in factory rather than a
+	// models.dev-generated catalog key).
+	const builtinModels = (LlmsModels.MODEL_COLLECTIONS_BY_PROVIDER_ID[providerId]
+		?.models ?? {}) as Record<string, ModelInfo>;
 	for (const [modelKey, model] of Object.entries(models ?? {})) {
 		const modelId = model.id?.trim() || modelKey.trim();
 		if (!modelId) {
@@ -464,12 +473,20 @@ function registerCustomModels(
 						],
 					}
 				: model;
+		const enriched =
+			storedModel.contextWindow === undefined &&
+			builtinModels[modelId]?.contextWindow !== undefined
+				? {
+						...storedModel,
+						contextWindow: builtinModels[modelId].contextWindow,
+					}
+				: storedModel;
 		LlmsModels.registerModel(
 			providerId,
 			modelId,
 			toStoredModelInfo(
 				modelId,
-				storedModel,
+				enriched,
 				generatedCapabilities,
 				generatedCapabilities !== undefined,
 			),

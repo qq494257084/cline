@@ -12,6 +12,7 @@ import { SessionNotFoundError } from "@cline/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { materializeUserFiles } from "./attachments";
 import {
+	applyContextWindowOverride,
 	buildSessionConnectionUpdate,
 	consumeWorkspaceMetadata,
 	createDesktopMistakeLimitPrompt,
@@ -307,6 +308,91 @@ describe("shouldUpdateSessionConnection", () => {
 				reasoningEffort: "high",
 			}),
 		).toBe(true);
+	});
+});
+
+describe("per-conversation context window budget", () => {
+	it("folds the budget into the start-time provider config", () => {
+		expect(
+			applyContextWindowOverride(
+				{ provider: "qwen", model: "qwen3.8-max", contextWindow: 200000 },
+				undefined,
+			),
+		).toEqual({
+			providerId: "qwen",
+			modelId: "qwen3.8-max",
+			maxInputTokens: 200000,
+		});
+	});
+
+	it("overrides only the input limit of an existing provider config", () => {
+		expect(
+			applyContextWindowOverride(
+				{ provider: "qwen", contextWindow: 128000 },
+				{
+					providerId: "qwen",
+					baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+					maxInputTokens: 1000000,
+				},
+			),
+		).toEqual({
+			providerId: "qwen",
+			baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+			maxInputTokens: 128000,
+		});
+	});
+
+	it("leaves the provider config alone without an override or on reset", () => {
+		const providerConfig = { providerId: "qwen", maxInputTokens: 1000000 };
+
+		expect(
+			applyContextWindowOverride({ provider: "qwen" }, providerConfig),
+		).toBe(providerConfig);
+		expect(
+			applyContextWindowOverride(
+				{ provider: "qwen", contextWindow: null },
+				providerConfig,
+			),
+		).toBe(providerConfig);
+	});
+
+	it("carries the budget on connection updates, including an explicit reset", () => {
+		expect(
+			buildSessionConnectionUpdate({
+				provider: "qwen",
+				model: "qwen3.8-max",
+				contextWindow: 200000,
+			}).contextWindow,
+		).toBe(200000);
+		expect(
+			buildSessionConnectionUpdate({
+				provider: "qwen",
+				model: "qwen3.8-max",
+				contextWindow: null,
+			}).contextWindow,
+		).toBeNull();
+		expect(
+			buildSessionConnectionUpdate({
+				provider: "qwen",
+				model: "qwen3.8-max",
+			}).contextWindow,
+		).toBeUndefined();
+	});
+
+	it("treats a budget change as a connection change", () => {
+		const current = {
+			provider: "qwen",
+			model: "qwen3.8-max",
+			contextWindow: 200000,
+		};
+
+		expect(
+			shouldUpdateSessionConnection(current, {
+				...current,
+				contextWindow: 32000,
+			}),
+		).toBe(true);
+		expect(shouldUpdateSessionConnection(current, { ...current })).toBe(false);
 	});
 });
 
@@ -3015,16 +3101,25 @@ describe("mistake-limit prompt", () => {
 		expect(ctx.pendingQuestions.size).toBe(0);
 	});
 
-	it("times out an unanswered question and removes it from polling", async () => {
+	it("keeps an unanswered question pending until the user answers", async () => {
 		vi.useFakeTimers();
 		try {
-			const { ctx, steer } = createPromptContext();
+			const { ctx, readQuestionRequest } = createPromptContext();
 			const decide = createDesktopMistakeLimitPrompt(ctx, () => "session-1");
-			const decision = decide(limitContext);
-			await vi.advanceTimersByTimeAsync(5 * 60_000);
+			let settled = false;
+			const decision = decide(limitContext).then((result) => {
+				settled = true;
+				return result;
+			});
+			await vi.advanceTimersByTimeAsync(6 * 60_000);
+			expect(settled).toBe(false);
+			expect(ctx.pendingQuestions.size).toBe(1);
+			const requestId = readQuestionRequest()?.requestId ?? "";
+			expect(resolveSidecarAskQuestion(ctx, requestId, "Stop this run")).toBe(
+				true,
+			);
 			await expect(decision).resolves.toMatchObject({ action: "stop" });
 			expect(ctx.pendingQuestions.size).toBe(0);
-			expect(steer).not.toHaveBeenCalled();
 		} finally {
 			vi.useRealTimers();
 		}

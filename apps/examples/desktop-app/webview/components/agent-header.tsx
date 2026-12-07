@@ -6,6 +6,8 @@ import {
 	Bot,
 	Check,
 	ChevronRight,
+	ChevronsDownUp,
+	ChevronsUpDown,
 	Clock3,
 	CornerUpLeft,
 	Loader2,
@@ -60,6 +62,11 @@ type AgentHeaderProps = {
 	/** Set when the open session is itself a child agent run. */
 	parentSession?: { sessionId: string; title?: string };
 	onOpenParentSession?: (parentSessionId: string) => void | Promise<void>;
+	/** Collapses every process row (tool calls, thinking traces, work
+	 * summaries) in the transcript at once. */
+	onCollapseProcessRows?: () => void;
+	/** Expands every process row in the transcript at once. */
+	onExpandProcessRows?: () => void;
 };
 
 function AgentHeaderImpl({
@@ -83,6 +90,8 @@ function AgentHeaderImpl({
 	onOpenAgentSession,
 	parentSession,
 	onOpenParentSession,
+	onCollapseProcessRows,
+	onExpandProcessRows,
 }: AgentHeaderProps) {
 	const [isEditingTitle, setIsEditingTitle] = useState(false);
 	const [titleInput, setTitleInput] = useState("");
@@ -156,6 +165,34 @@ function AgentHeaderImpl({
 								<span className="text-destructive">-{deletions}</span>
 							</Button>
 						)}
+						{onCollapseProcessRows ? (
+							<Button
+								aria-label="Collapse all process rows"
+								className="flex items-center rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground"
+								id="collapse-process-rows"
+								onClick={() => onCollapseProcessRows()}
+								size="icon-sm"
+								title="Collapse all process rows"
+								type="button"
+								variant="ghost"
+							>
+								<ChevronsDownUp className="size-4" />
+							</Button>
+						) : null}
+						{onExpandProcessRows ? (
+							<Button
+								aria-label="Expand all process rows"
+								className="flex items-center rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground"
+								id="expand-process-rows"
+								onClick={() => onExpandProcessRows()}
+								size="icon-sm"
+								title="Expand all process rows"
+								type="button"
+								variant="ghost"
+							>
+								<ChevronsUpDown className="size-4" />
+							</Button>
+						) : null}
 						{/* A child agent run leads back to its parent instead of starting a
 					    new session: "new session" is a top-level action that does not
 					    belong to a run nested inside another one. */}

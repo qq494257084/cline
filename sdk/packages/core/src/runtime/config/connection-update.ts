@@ -10,6 +10,12 @@ export interface ConnectionUpdate {
 	reasoningEffort?: CoreSessionConfig["reasoningEffort"] | null;
 	thinking?: CoreSessionConfig["thinking"] | null;
 	thinkingBudgetTokens?: CoreSessionConfig["thinkingBudgetTokens"] | null;
+	/**
+	 * Per-session context window budget in tokens. It replaces the model
+	 * catalog's limit for this session only; `null` drops the override so the
+	 * catalog/provider settings decide again.
+	 */
+	contextWindow?: number | null;
 }
 
 export interface ConnectionUpdateInput {
@@ -22,6 +28,7 @@ export interface ConnectionUpdateInput {
 	thinking?: boolean;
 	reasoningEffort?: CoreSessionConfig["reasoningEffort"];
 	thinkingBudgetTokens?: number;
+	contextWindow?: number | null;
 }
 
 /**
@@ -51,6 +58,8 @@ export function buildConnectionUpdate(
 	if (input.providerConfig !== undefined) {
 		update.providerConfig = input.providerConfig;
 	}
+	if (input.contextWindow !== undefined)
+		update.contextWindow = input.contextWindow;
 	if (input.thinking === false) {
 		update.thinking = false;
 		update.reasoningEffort = null;
