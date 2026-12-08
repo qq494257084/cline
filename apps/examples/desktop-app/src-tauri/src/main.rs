@@ -21,6 +21,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 use tauri::menu::{Menu, MenuItemKind, PredefinedMenuItem, Submenu};
+#[cfg(target_os = "windows")]
+use tauri::tray::{MouseButton, TrayIconEvent};
 use tauri::{
     menu::{MenuBuilder, MenuItem},
     tray::TrayIconBuilder,
@@ -1537,6 +1539,22 @@ fn setup_tray_icon(
         .tooltip(tray_tooltip_text(app.package_info().name.as_str(), 0));
     #[cfg(target_os = "macos")]
     let tray = tray.icon_as_template(true);
+    // Windows tray convention: right click opens the menu, left double click
+    // activates the app. Left-click menu popup is disabled only here; macOS
+    // keeps tinting-and-menu on left click, and Linux delivers no tray events
+    // for Tauri to react to.
+    #[cfg(target_os = "windows")]
+    let tray = tray.show_menu_on_left_click(false);
+    #[cfg(target_os = "windows")]
+    let tray = tray.on_tray_icon_event(|tray, event| {
+        if let TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        } = event
+        {
+            show_main_window(tray.app_handle());
+        }
+    });
 
     tray.on_menu_event(|app, event| match event.id().as_ref() {
         TRAY_OPEN_MENU_ID => show_main_window(app),

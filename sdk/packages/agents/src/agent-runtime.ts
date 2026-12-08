@@ -70,6 +70,11 @@ const MAX_TOKENS_INCOMPLETE_TURN_MESSAGE =
  * model that keeps overflowing still ends rather than looping forever.
  */
 const MAX_TOKENS_RECOVERY_LIMIT = 3;
+/** Consecutive content-filter recoveries allowed per run; see recoverFromContentFilteredTurn. */
+const CONTENT_FILTER_RETRY_LIMIT = 2;
+/** Backoff before re-issuing a filtered turn: relay filters are often per-instance, so a delayed retry routes elsewhere. */
+const CONTENT_FILTER_RETRY_BASE_DELAY_MS = 2_000;
+const CONTENT_FILTER_RETRY_MAX_DELAY_MS = 15_000;
 /** Nudge appended after an output-limit cut-off, asking for more concise output. */
 const MAX_TOKENS_RECOVERY_NUDGE =
 	"Your previous response was cut off because it reached the model's output-token limit before finishing. Keep responses concise: take one small step at a time, avoid long explanations, and write large files or command output in smaller chunks across multiple tool calls.";
@@ -89,6 +94,21 @@ const PROVIDER_ERROR_MAX_RETRIES = 3;
 const PROVIDER_ERROR_RETRY_BASE_DELAY_MS = 1_000;
 /** Upper bound on any single backoff wait. */
 const PROVIDER_ERROR_RETRY_MAX_DELAY_MS = 15_000;
+
+/**
+ * Recovery budget for empty stream-error turns — the model's stream failed
+ * before producing any content (e.g. "Response stream ended without a finish
+ * reason"). Model-layer and turn-level retries are already exhausted by the
+ * time this runs. Such failures are typically transient endpoint outages
+ * rather than permanent rejections, so the run waits out a backoff and
+ * re-issues the turn unchanged, with no per-attempt limit: the budget is
+ * cumulative wall-clock time per run. Any turn that makes progress resets
+ * it, so a long task survives repeated intermittent outages while a
+ * persistently dead endpoint still ends the run once the budget is spent.
+ */
+const STREAM_ERROR_RECOVERY_BASE_DELAY_MS = 5_000;
+const STREAM_ERROR_RECOVERY_MAX_DELAY_MS = 30_000;
+const STREAM_ERROR_RECOVERY_MAX_TOTAL_MS = 15 * 60_000;
 
 /**
  * Terminal message for a turn the provider blocked. Kept separate from the
@@ -607,6 +627,12 @@ export class AgentRuntime {
 	private overflowRecoveryAttempted = false;
 	/** Consecutive output-limit cut-offs recovered this run; see MAX_TOKENS_RECOVERY_LIMIT. */
 	private maxTokensRecoveryCount = 0;
+	/** Consecutive content-filter blocks recovered this run; see CONTENT_FILTER_RETRY_LIMIT. */
+	private contentFilterRetryCount = 0;
+	/** Cumulative wall-clock ms spent recovering empty stream-error turns; see STREAM_ERROR_RECOVERY_MAX_TOTAL_MS. */
+	private streamErrorRecoveryTotalMs = 0;
+	/** Consecutive empty stream-error recoveries; drives the exponential backoff. */
+	private streamErrorRecoveryCount = 0;
 	/** One automatic recovery attempt per run for max-tokens-truncated turns. */
 	private maxTokensRecoveryAttempted = false;
 	private initialization?: Promise<void>;
@@ -821,6 +847,7 @@ export class AgentRuntime {
 		this.pendingHookContexts = [];
 		this.maxTokensRecoveryCount = 0;
 		this.maxTokensRecoveryAttempted = false;
+		this.contentFilterRetryCount = 0;
 
 		try {
 			await this.callBeforeRunHooks();
@@ -885,6 +912,27 @@ export class AgentRuntime {
 					// field unset and the attribute is omitted.
 					if (finishReason === "error") {
 						this.state.lastFinishReason = finishReason;
+						// An empty turn whose stream died is usually a transient
+						// endpoint outage: model-layer and turn-level retries already
+						// ran, so give the run a cumulative wait budget instead of
+						// failing outright. Recovery needs a boundary-declared retryable
+						// flag (an error-less finish carries none), must skip turns that
+						// already ran provider-executed tools (re-issuing would repeat
+						// those side effects), and auth/context-overflow rejections stay
+						// terminal because the boundary marked them non-retryable.
+						if (
+							this.state.lastErrorRetryable === true &&
+							!this.hasModelToolActivity(message) &&
+							(await this.recoverFromEmptyStreamErrorTurn(this.state.lastError))
+						) {
+							await this.emit({
+								type: "turn-finished",
+								snapshot: this.snapshot(),
+								iteration: this.state.iteration,
+								toolCallCount: 0,
+							});
+							continue;
+						}
 						throw new Error(this.state.lastError ?? "Model stream failed");
 					}
 					// Provider-executed tool activity lives in message metadata, not
@@ -903,6 +951,22 @@ export class AgentRuntime {
 						finishReason !== "unknown"
 					) {
 						this.state.lastFinishReason = finishReason;
+						// Relay-style providers (Gemini-backed OpenAI-compatible endpoints
+						// especially) block intermittently: the model layer already retried
+						// immediately in-stream, so one more delayed re-issue of the
+						// unchanged prompt is worth it before giving up.
+						if (
+							finishReason === "content-filter" &&
+							(await this.recoverFromContentFilteredTurn())
+						) {
+							await this.emit({
+								type: "turn-finished",
+								snapshot: this.snapshot(),
+								iteration: this.state.iteration,
+								toolCallCount: 0,
+							});
+							continue;
+						}
 						throw new Error(
 							finishReason === "content-filter"
 								? CONTENT_FILTER_EMPTY_TURN_MESSAGE
@@ -914,6 +978,31 @@ export class AgentRuntime {
 					(part: AgentMessagePart): part is AgentToolCallPart =>
 						part.type === "tool-call",
 				);
+
+				// A stream that died mid-turn leaves a text fragment with no replay
+				// value (a half sentence, often the first chunk the endpoint managed
+				// to send). Recover by discarding the fragment and re-issuing the turn
+				// unchanged — before it is recorded into history, so the transcript
+				// stays clean. Unlike an in-turn retry this cannot duplicate content:
+				// the fragment's turn is finished first and the re-issue is a fresh
+				// turn. Exhaustion falls through to the throw below, which keeps the
+				// recorded fragment so the user sees what arrived before the failure.
+				if (
+					finishReason === "error" &&
+					toolCalls.length === 0 &&
+					message.content.length > 0 &&
+					!this.hasModelToolActivity(message) &&
+					this.state.lastErrorRetryable === true &&
+					(await this.recoverFromEmptyStreamErrorTurn(this.state.lastError))
+				) {
+					await this.emit({
+						type: "turn-finished",
+						snapshot: this.snapshot(),
+						iteration: this.state.iteration,
+						toolCallCount: 0,
+					});
+					continue;
+				}
 
 				finalAssistantMessage = message;
 				await this.recordAssistantMessage(message, finishReason);
@@ -953,9 +1042,13 @@ export class AgentRuntime {
 					this.state.lastFinishReason = finishReason;
 					throw new Error(this.state.lastError ?? "Model stream failed");
 				}
-				// A turn that yields tool calls is progress: reset the cut-off streak.
+				// A turn that yields tool calls is progress: reset the cut-off and
+				// content-filter streaks.
 				if (toolCalls.length > 0) {
 					this.maxTokensRecoveryCount = 0;
+					this.contentFilterRetryCount = 0;
+					this.streamErrorRecoveryCount = 0;
+					this.streamErrorRecoveryTotalMs = 0;
 				}
 				this.state.pendingToolCalls = toolCalls.map((part) => part.toolCallId);
 
@@ -1192,6 +1285,91 @@ export class AgentRuntime {
 			},
 		});
 		await this.addUserReminderMessage(MAX_TOKENS_RECOVERY_NUDGE);
+		return true;
+	}
+
+	/**
+	 * Recover from a turn the provider's content filter blocked entirely: wait
+	 * out a backoff and let the loop re-issue the turn unchanged, up to
+	 * CONTENT_FILTER_RETRY_LIMIT consecutive times. The model layer already
+	 * retried the identical request immediately (retry-empty-response
+	 * middleware); relay-style providers block per-backend-instance, so a
+	 * delayed retry often routes to an instance that lets the same prompt
+	 * through. Unlike max-tokens recovery no nudge is injected: the block is
+	 * not model behavior, and the prompt that produced it must be re-sent
+	 * unchanged. Returns false once the limit is exhausted so the run fails
+	 * with the original terminal error.
+	 */
+	private async recoverFromContentFilteredTurn(): Promise<boolean> {
+		if (this.contentFilterRetryCount >= CONTENT_FILTER_RETRY_LIMIT) {
+			return false;
+		}
+		this.contentFilterRetryCount += 1;
+		const delayMs = Math.min(
+			CONTENT_FILTER_RETRY_BASE_DELAY_MS *
+				2 ** (this.contentFilterRetryCount - 1),
+			CONTENT_FILTER_RETRY_MAX_DELAY_MS,
+		);
+		await this.emit({
+			type: "status-notice",
+			snapshot: this.snapshot(),
+			message: `response blocked by a content filter — retrying after ${Math.round(delayMs / 1000)}s (attempt ${this.contentFilterRetryCount}/${CONTENT_FILTER_RETRY_LIMIT})`,
+			metadata: {
+				kind: "content_filter_retry",
+				reason: "content_filter_retry",
+				phase: "started",
+				iteration: this.state.iteration,
+				attempt: this.contentFilterRetryCount,
+				maxRetries: CONTENT_FILTER_RETRY_LIMIT,
+				delayMs,
+			},
+		});
+		await this.abortableDelay(delayMs);
+		return true;
+	}
+
+	/**
+	 * Recover from a turn whose model stream failed before producing any
+	 * content: wait out a backoff and let the loop re-issue the turn
+	 * unchanged. There is no per-attempt limit — the cumulative budget
+	 * (STREAM_ERROR_RECOVERY_MAX_TOTAL_MS) bounds the total time one run may
+	 * spend waiting on a failing endpoint. The backoff grows exponentially up
+	 * to a cap, so a flaky endpoint is retried promptly while a hard outage
+	 * backs off. Returns false once the budget is exhausted so the run fails
+	 * with the original error. Reset by any turn that makes progress.
+	 */
+	private async recoverFromEmptyStreamErrorTurn(
+		providerError: string | undefined,
+	): Promise<boolean> {
+		const nextDelayMs = Math.min(
+			STREAM_ERROR_RECOVERY_BASE_DELAY_MS * 2 ** this.streamErrorRecoveryCount,
+			STREAM_ERROR_RECOVERY_MAX_DELAY_MS,
+		);
+		if (
+			this.streamErrorRecoveryTotalMs + nextDelayMs >
+			STREAM_ERROR_RECOVERY_MAX_TOTAL_MS
+		) {
+			return false;
+		}
+		this.streamErrorRecoveryCount += 1;
+		this.streamErrorRecoveryTotalMs += nextDelayMs;
+		await this.emit({
+			type: "status-notice",
+			snapshot: this.snapshot(),
+			message: `model stream failed before any output — retrying in ${Math.round(nextDelayMs / 1000)}s (waited ${Math.round(this.streamErrorRecoveryTotalMs / 1000)}s of the ${Math.round(STREAM_ERROR_RECOVERY_MAX_TOTAL_MS / 1000)}s budget)`,
+			metadata: {
+				kind: "stream_error_recovery",
+				reason: "stream_error_recovery",
+				phase: "started",
+				iteration: this.state.iteration,
+				attempt: this.streamErrorRecoveryCount,
+				delayMs: nextDelayMs,
+				totalWaitedMs: this.streamErrorRecoveryTotalMs,
+				maxTotalMs: STREAM_ERROR_RECOVERY_MAX_TOTAL_MS,
+				providerError,
+			},
+		});
+		await this.abortableDelay(nextDelayMs);
 		return true;
 	}
 

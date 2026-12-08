@@ -428,13 +428,26 @@ export function SettingsView({
 	);
 
 	const updateProviderModels = useCallback(
-		async (id: string, models: string[]) => {
+		async (
+			id: string,
+			models: string[],
+			addedModel?: { id: string; contextWindow?: number },
+		) => {
 			setModelsLoadingByProvider((prev) => ({ ...prev, [id]: true }));
 			setModelsErrorByProvider((prev) => ({ ...prev, [id]: null }));
 			try {
 				await desktopClient.invoke("update_provider_models", {
 					provider: id,
 					models,
+					...(addedModel &&
+					typeof addedModel.contextWindow === "number" &&
+					addedModel.contextWindow > 0
+						? {
+								model_metadata: {
+									[addedModel.id]: { contextWindow: addedModel.contextWindow },
+								},
+							}
+						: {}),
 				});
 				await loadProviderModels(id);
 			} catch (error) {
@@ -606,8 +619,8 @@ export function SettingsView({
 					onConnect={() => connectProvider(selectedProvider.id)}
 					onDisconnect={() => void disconnectProvider(selectedProvider.id)}
 					onLoadModels={() => void loadProviderModels(selectedProvider.id)}
-					onUpdateModels={(models) =>
-						void updateProviderModels(selectedProvider.id, models)
+					onUpdateModels={(models, addedModel) =>
+						void updateProviderModels(selectedProvider.id, models, addedModel)
 					}
 					onOAuthLogin={
 						usesOAuth(selectedProvider)

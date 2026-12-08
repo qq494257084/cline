@@ -686,7 +686,7 @@ describe("ChatInputBar", () => {
 		expect(onSend).not.toHaveBeenCalled();
 	});
 
-	it("blocks sending existing draft images after switching models and preserves the draft", async () => {
+	it("keeps sending draft images after switching to a model without declared vision", async () => {
 		const onSend = vi.fn();
 		const attachments = [{ id: "image", name: "photo.jfif", isImage: true }];
 		await renderVoiceComposer({ onSend, attachments, prompt: "Describe it" });
@@ -701,7 +701,7 @@ describe("ChatInputBar", () => {
 				{ id: "text-only", name: "Text only", inputModalities: ["text"] },
 			]);
 		});
-		expect(container.querySelector("output")?.textContent).toContain(
+		expect(container.querySelector("output")?.textContent ?? "").not.toContain(
 			"doesn’t support",
 		);
 		const textarea = container.querySelector("textarea");
@@ -710,8 +710,8 @@ describe("ChatInputBar", () => {
 				new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
 			);
 		});
-		expect(onSend).not.toHaveBeenCalled();
-		expect(textarea?.value).toBe("Describe it");
+		expect(onSend).toHaveBeenCalledWith("Describe it");
+		expect(textarea?.value).toBe("");
 		await renderVoiceComposer({
 			onSend,
 			attachments: [],
@@ -849,7 +849,7 @@ describe("ChatInputBar", () => {
 		expect(localAttach).toHaveBeenCalledWith([text]);
 	});
 
-	it("blocks cloud images for a model without vision support", async () => {
+	it("attaches cloud images for a model without declared vision support", async () => {
 		const onAttachFiles = vi.fn();
 		loadProviderModelCatalogMock.mockResolvedValue({
 			...providerCatalog(null),
@@ -872,14 +872,11 @@ describe("ChatInputBar", () => {
 		await act(async () =>
 			input?.dispatchEvent(new Event("change", { bubbles: true })),
 		);
-		expect(onAttachFiles).not.toHaveBeenCalled();
-		expect(toastMock).toHaveBeenCalledWith(
+		expect(onAttachFiles).toHaveBeenCalledWith([png]);
+		expect(toastMock).not.toHaveBeenCalledWith(
 			expect.objectContaining({
 				title: "This model doesn’t support image input",
 			}),
-		);
-		expect(toastMock.mock.calls.at(-1)?.[0]?.description).not.toContain(
-			"Other files can still be attached",
 		);
 	});
 
@@ -3335,7 +3332,7 @@ describe("ChatInputBar", () => {
 		true,
 		false,
 		undefined,
-	])("handles clipboard and file images with image support %s", async (supportsImages) => {
+	])("handles clipboard and file images regardless of declared support %s", async (supportsImages) => {
 		const onAttachFiles = vi.fn();
 		const onPromptInputChange = vi.fn();
 		await act(async () => {
@@ -3427,23 +3424,17 @@ describe("ChatInputBar", () => {
 		const imagePaste = await pasteWithClipboard([
 			{ kind: "file", type: "image/png", getAsFile: () => png },
 		]);
-		expect(onAttachFiles).toHaveBeenCalledTimes(
-			supportsImages === false ? 0 : 1,
-		);
-		if (supportsImages !== false) {
-			const attached = onAttachFiles.mock.calls[0][0] as File[];
-			expect(attached).toHaveLength(1);
-			expect(attached[0].name).toMatch(/^pasted-image-.+\.png$/);
-		}
+		expect(onAttachFiles).toHaveBeenCalledTimes(1);
+		const attached = onAttachFiles.mock.calls[0][0] as File[];
+		expect(attached).toHaveLength(1);
+		expect(attached[0].name).toMatch(/^pasted-image-.+\.png$/);
 		expect(imagePaste.defaultPrevented).toBe(true);
 
 		// Plain-text pastes stay untouched so normal text pasting keeps working.
 		const textPaste = await pasteWithClipboard([
 			{ kind: "string", type: "text/plain", getAsFile: () => null },
 		]);
-		expect(onAttachFiles).toHaveBeenCalledTimes(
-			supportsImages === false ? 0 : 1,
-		);
+		expect(onAttachFiles).toHaveBeenCalledTimes(1);
 		expect(textPaste.defaultPrevented).toBe(false);
 
 		onAttachFiles.mockClear();
@@ -3462,11 +3453,12 @@ describe("ChatInputBar", () => {
 		await act(async () => {
 			fileInput.dispatchEvent(new Event("change", { bubbles: true }));
 		});
-		expect(onAttachFiles).toHaveBeenCalledWith(
-			supportsImages === false
-				? [textFile]
-				: [png, textFile, imageWithoutMime, genericImage],
-		);
+		expect(onAttachFiles).toHaveBeenCalledWith([
+			png,
+			textFile,
+			imageWithoutMime,
+			genericImage,
+		]);
 	});
 });
 

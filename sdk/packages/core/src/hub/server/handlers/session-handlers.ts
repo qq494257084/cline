@@ -195,6 +195,17 @@ export function readSessionConnectionUpdate(
 			updates.thinkingBudgetTokens = null;
 		}
 	}
+	if (Object.hasOwn(record, "contextWindow")) {
+		if (
+			typeof record.contextWindow === "number" &&
+			Number.isFinite(record.contextWindow) &&
+			record.contextWindow > 0
+		) {
+			updates.contextWindow = Math.trunc(record.contextWindow);
+		} else if (record.contextWindow === null) {
+			updates.contextWindow = null;
+		}
+	}
 	return normalizeConnectionUpdate(updates);
 }
 

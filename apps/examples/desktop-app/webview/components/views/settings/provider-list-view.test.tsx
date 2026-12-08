@@ -99,11 +99,13 @@ describe("ProviderDetailContent models", () => {
 		await act(async () => {
 			container
 				.querySelector<HTMLButtonElement>(
-					'[aria-label="New model ID"] + button',
+					'[aria-label="New model ID"] ~ button',
 				)
 				?.click();
 		});
-		expect(onUpdateModels).toHaveBeenCalledWith(["alpha", "beta", "gamma"]);
+		expect(onUpdateModels).toHaveBeenCalledWith(["alpha", "beta", "gamma"], {
+			id: "gamma",
+		});
 	});
 
 	it.each([
@@ -671,7 +673,7 @@ describe("ProviderDetailContent audio capabilities", () => {
 			await act(async () => {
 				container
 					.querySelector<HTMLButtonElement>(
-						'[aria-label="New model ID"] + button',
+						'[aria-label="New model ID"] ~ button',
 					)
 					?.click();
 			});
@@ -679,10 +681,10 @@ describe("ProviderDetailContent audio capabilities", () => {
 
 		await render(baseProvider);
 		await addModel("custom/one");
-		expect(onUpdateModels).toHaveBeenLastCalledWith([
-			"anthropic/claude-opus-5",
-			"custom/one",
-		]);
+		expect(onUpdateModels).toHaveBeenLastCalledWith(
+			["anthropic/claude-opus-5", "custom/one"],
+			{ id: "custom/one" },
+		);
 
 		// The parent applies the update and hands back the new list (as
 		// settings-view does after update_provider_models + reload).
@@ -701,11 +703,10 @@ describe("ProviderDetailContent audio capabilities", () => {
 		// The second addition must include the first one — the stale fetched
 		// list used to shadow the update and submit a list without it.
 		await addModel("custom/two");
-		expect(onUpdateModels).toHaveBeenLastCalledWith([
-			"anthropic/claude-opus-5",
-			"custom/one",
-			"custom/two",
-		]);
+		expect(onUpdateModels).toHaveBeenLastCalledWith(
+			["anthropic/claude-opus-5", "custom/one", "custom/two"],
+			{ id: "custom/two" },
+		);
 	});
 
 	it("refreshes featured providers and renders tier badges and descriptions", async () => {

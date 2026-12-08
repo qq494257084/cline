@@ -81,6 +81,43 @@ html[data-windows-custom-titlebar] [data-slot="toast-viewport"] {
  * @cline/ui (components/markdown.css and agent-chat.css), shared with the
  * cloud dashboard so both products render assistant output identically. */
 
+/* Table expand control. @cline/ui flattens the table card to a single box
+ * (padding/gap 0), so Streamdown's action row is lifted out of flow and laid
+ * over the top-right corner instead of costing every table a toolbar strip. */
+.cline-markdown [data-streamdown="table-wrapper"] {
+	position: relative;
+}
+
+.cline-markdown [data-streamdown="table-wrapper"] > div:has(> button) {
+	position: absolute;
+	inset: 0 0 auto auto;
+	z-index: 1;
+	padding: 0.25rem 0.3rem;
+	opacity: 0;
+	transition: opacity 120ms ease;
+}
+
+.cline-markdown [data-streamdown="table-wrapper"]:hover > div:has(> button),
+.cline-markdown
+	[data-streamdown="table-wrapper"]
+	> div:focus-within:has(> button) {
+	opacity: 1;
+}
+
+@media (hover: none) {
+	.cline-markdown [data-streamdown="table-wrapper"] > div:has(> button) {
+		opacity: 1;
+	}
+}
+
+/* Streamdown caps every table at 300px inline. `vertical` keeps the native
+ * corner grip height-only; the cap itself is dropped from the pointerdown
+ * handler because a clamped max-height would stop the grip from growing. */
+.cline-markdown [data-streamdown="table-wrapper"]
+	> div:has(> [data-streamdown="table"]) {
+	resize: vertical;
+}
+
 /* Softens the welcome <-> conversation swap: the hero and the message grid
  * replace each other in a single commit, which otherwise reads as a hard
  * white flash. Plays whenever the element (re)becomes visible — display:none

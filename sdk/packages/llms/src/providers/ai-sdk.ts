@@ -1410,6 +1410,24 @@ interface CapturedStreamError {
 	baseMessage: string;
 }
 
+/**
+ * Marks errors thrown for locally-validated, deterministic outcomes (e.g.
+ * generated images rejected by the media budget): a retry re-emits the same
+ * rejection, so the catch-all statusless-errors-retry policy must not retry
+ * them. Applied where the error is synthesized, checked where it is captured.
+ */
+const DETERMINISTIC_ERROR_MARKER = Symbol.for(
+	"cline.llms.deterministicProviderError",
+);
+
+function isDeterministicError(error: unknown): boolean {
+	return (
+		error != null &&
+		typeof error === "object" &&
+		(error as Record<symbol, unknown>)[DETERMINISTIC_ERROR_MARKER] === true
+	);
+}
+
 function captureStreamError(
 	error: unknown,
 	phase: CapturedStreamError["phase"] = "stream_callback",
@@ -1923,6 +1941,11 @@ async function* emitAiSdkEvents(
 						"Model returned no supported media",
 				),
 			);
+			// Locally-synthesized validation failures (oversized media,
+			// unsupported output) are deterministic: retrying re-emits the
+			// same rejection, so they are not retryable even under the
+			// statusless-errors-retry policy.
+			streamError.retryable = false;
 		}
 	}
 
@@ -2249,9 +2272,13 @@ function createAiSdkProvider(
 						};
 					}
 					if (emittedImages === 0) {
-						throw new Error(
+						const error = new Error(
 							rejectedImageError ?? "Image model returned no supported images",
 						);
+						(error as unknown as Record<symbol, unknown>)[
+							DETERMINISTIC_ERROR_MARKER
+						] = true;
+						throw error;
 					}
 					if (result.usage) {
 						yield {
@@ -2365,6 +2392,12 @@ function createAiSdkProvider(
 				// NoOutputGeneratedError that the AI SDK throws when 0 steps are recorded.
 				const captured =
 					capturedError.current ?? captureStreamError(error, "request_start");
+				// Locally-synthesized deterministic failures (rejected image output)
+				// retry to the same result; the statusless-errors-retry policy must
+				// not apply to them.
+				if (isDeterministicError(error)) {
+					captured.retryable = false;
+				}
 				await reportError(captured, "provider.create_or_stream");
 				yield {
 					type: "finish",

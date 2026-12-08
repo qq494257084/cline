@@ -3970,6 +3970,306 @@ describe("useChatSession", () => {
 		]);
 	});
 
+	it("renders a queued follow-up bubble immediately and re-keys it on drain", async () => {
+		// Regression: a prompt queued behind an in-flight turn used to render
+		// nowhere in the transcript until the runtime drained it after the
+		// current turn ended, so the user's own message looked lost. It must
+		// appear at once and re-key (not duplicate) when the drain lands.
+		const sendResolvers: Array<(value: unknown) => void> = [];
+		invokeMock.mockImplementation(
+			async (command: string, args?: Record<string, unknown>) => {
+				if (command === "get_process_context") {
+					return { cwd: "/workspace/cline", workspaceRoot: "/workspace/cline" };
+				}
+				if (command === "chat_session_command") {
+					const request = args?.request as
+						| { action?: string; config?: { sessionId?: string } }
+						| undefined;
+					if (request?.action === "start") {
+						return { sessionId: request.config?.sessionId };
+					}
+					if (request?.action === "send") {
+						return await new Promise((resolve) => {
+							sendResolvers.push(resolve);
+						});
+					}
+					return { promptsInQueue: [] };
+				}
+				return [];
+			},
+		);
+
+		let firstSend: Promise<boolean> | undefined;
+		let secondSend: Promise<boolean> | undefined;
+		await act(async () => {
+			firstSend = current.sendPrompt("first");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		});
+		await act(async () => {
+			secondSend = current.sendPrompt("hello there");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		});
+		const sid = current.sessionId;
+
+		const bubblesBeforeDrain = current.messages.filter(
+			(message) => message.role === "user" && message.content === "hello there",
+		);
+		expect(bubblesBeforeDrain).toHaveLength(1);
+
+		const chatEventHandler = handlerFor("chat_event");
+		await act(async () => {
+			chatEventHandler({
+				sessionId: sid,
+				stream: "chat_queued_prompt_start",
+				chunk: JSON.stringify({ promptId: "p1", prompt: "hello there" }),
+				ts: Date.now(),
+				index: 1,
+			});
+		});
+
+		const bubblesAfterDrain = current.messages.filter(
+			(message) => message.role === "user" && message.content === "hello there",
+		);
+		expect(bubblesAfterDrain).toHaveLength(1);
+		expect(bubblesAfterDrain[0]?.id).toBe("queued_user_p1");
+
+		await act(async () => {
+			sendResolvers.forEach((resolve) => {
+				resolve({ sessionId: sid, ok: true, queued: true, promptsInQueue: [] });
+			});
+			await firstSend;
+			await secondSend;
+		});
+	});
+
+	it("re-keys a queued bubble that streamed rows landed after", async () => {
+		// The optimistic bubble can end up under rows streamed after the send
+		// (previous-turn tail or a racing delta). The drain re-key must reach it
+		// instead of appending a second copy at the very end.
+		const sendResolvers: Array<(value: unknown) => void> = [];
+		invokeMock.mockImplementation(
+			async (command: string, args?: Record<string, unknown>) => {
+				if (command === "get_process_context") {
+					return { cwd: "/workspace/cline", workspaceRoot: "/workspace/cline" };
+				}
+				if (command === "chat_session_command") {
+					const request = args?.request as
+						| { action?: string; config?: { sessionId?: string } }
+						| undefined;
+					if (request?.action === "start") {
+						return { sessionId: request.config?.sessionId };
+					}
+					if (request?.action === "send") {
+						return await new Promise((resolve) => {
+							sendResolvers.push(resolve);
+						});
+					}
+					return { promptsInQueue: [] };
+				}
+				return [];
+			},
+		);
+
+		let firstSend: Promise<boolean> | undefined;
+		let secondSend: Promise<boolean> | undefined;
+		await act(async () => {
+			firstSend = current.sendPrompt("first");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		});
+		await act(async () => {
+			secondSend = current.sendPrompt("hello there");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		});
+		const sid = current.sessionId;
+		const chatEventHandler = handlerFor("chat_event");
+
+		await act(async () => {
+			chatEventHandler({
+				sessionId: sid,
+				stream: "chat_text",
+				chunk: "tail of previous turn",
+				ts: Date.now(),
+				index: 1,
+			});
+			await new Promise((resolve) => setTimeout(resolve, 60));
+		});
+
+		await act(async () => {
+			chatEventHandler({
+				sessionId: sid,
+				stream: "chat_queued_prompt_start",
+				chunk: JSON.stringify({ promptId: "p1", prompt: "hello there" }),
+				ts: Date.now(),
+				index: 2,
+			});
+		});
+
+		const users = current.messages.filter((message) => message.role === "user");
+		expect(users).toHaveLength(2);
+		const drained = users.find((message) => message.content === "hello there");
+		expect(drained?.id).toBe("queued_user_p1");
+		// The re-keyed bubble keeps its earlier position, ahead of the drained
+		// turn's streamed assistant row.
+		const drainedIndex = current.messages.findIndex(
+			(message) => message.id === "queued_user_p1",
+		);
+		const assistantIndex = current.messages.findIndex(
+			(message) => message.content === "tail of previous turn",
+		);
+		expect(drainedIndex).toBeLessThan(assistantIndex);
+
+		await act(async () => {
+			sendResolvers.forEach((resolve) => {
+				resolve({ sessionId: sid, ok: true, queued: true, promptsInQueue: [] });
+			});
+			await firstSend;
+			await secondSend;
+		});
+	});
+
+	it("keeps an optimistic queue entry across a stale empty snapshot", async () => {
+		// A pre-enqueue prompts_in_queue_state snapshot must not erase the row
+		// the composer just showed; a later snapshot that acknowledges the same
+		// prompt collapses it to the server copy without duplicating.
+		const sendResolvers: Array<(value: unknown) => void> = [];
+		invokeMock.mockImplementation(
+			async (command: string, args?: Record<string, unknown>) => {
+				if (command === "get_process_context") {
+					return { cwd: "/workspace/cline", workspaceRoot: "/workspace/cline" };
+				}
+				if (command === "chat_session_command") {
+					const request = args?.request as
+						| { action?: string; config?: { sessionId?: string } }
+						| undefined;
+					if (request?.action === "start") {
+						return { sessionId: request.config?.sessionId };
+					}
+					if (request?.action === "send") {
+						return await new Promise((resolve) => {
+							sendResolvers.push(resolve);
+						});
+					}
+					return { promptsInQueue: [] };
+				}
+				return [];
+			},
+		);
+
+		let firstSend: Promise<boolean> | undefined;
+		let secondSend: Promise<boolean> | undefined;
+		await act(async () => {
+			firstSend = current.sendPrompt("first");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		});
+		await act(async () => {
+			secondSend = current.sendPrompt("hello there");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		});
+		const sid = current.sessionId;
+		expect(current.promptsInQueue.map((item) => item.prompt)).toEqual([
+			"hello there",
+		]);
+
+		const queueHandler = handlerFor("prompts_in_queue_state");
+		await act(async () => {
+			queueHandler({ sessionId: sid, items: [] });
+		});
+		expect(current.promptsInQueue.map((item) => item.prompt)).toEqual([
+			"hello there",
+		]);
+
+		await act(async () => {
+			queueHandler({
+				sessionId: sid,
+				items: [{ id: "srv-1", prompt: "hello there", steer: false }],
+			});
+		});
+		expect(current.promptsInQueue).toEqual([
+			{ id: "srv-1", prompt: "hello there", steer: false },
+		]);
+
+		await act(async () => {
+			sendResolvers.forEach((resolve) => {
+				resolve({ sessionId: sid, ok: true, queued: true, promptsInQueue: [] });
+			});
+			await firstSend;
+			await secondSend;
+		});
+	});
+
+	it("retracts a queued bubble when the prompt is removed after acknowledgement", async () => {
+		// Once the runtime acknowledges a queued prompt the banner carries the
+		// server id, so removing it must still retract the transcript bubble
+		// (matched by content) rather than leave an orphan row behind.
+		const sendResolvers: Array<(value: unknown) => void> = [];
+		invokeMock.mockImplementation(
+			async (command: string, args?: Record<string, unknown>) => {
+				if (command === "get_process_context") {
+					return { cwd: "/workspace/cline", workspaceRoot: "/workspace/cline" };
+				}
+				if (command === "chat_session_command") {
+					const request = args?.request as
+						| { action?: string; config?: { sessionId?: string } }
+						| undefined;
+					if (request?.action === "start") {
+						return { sessionId: request.config?.sessionId };
+					}
+					if (request?.action === "send") {
+						return await new Promise((resolve) => {
+							sendResolvers.push(resolve);
+						});
+					}
+					return { promptsInQueue: [] };
+				}
+				return [];
+			},
+		);
+
+		let firstSend: Promise<boolean> | undefined;
+		let secondSend: Promise<boolean> | undefined;
+		await act(async () => {
+			firstSend = current.sendPrompt("first");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		});
+		await act(async () => {
+			secondSend = current.sendPrompt("hello there");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		});
+		const sid = current.sessionId;
+
+		const queueHandler = handlerFor("prompts_in_queue_state");
+		await act(async () => {
+			queueHandler({
+				sessionId: sid,
+				items: [{ id: "srv-1", prompt: "hello there", steer: false }],
+			});
+		});
+		expect(
+			current.messages.filter(
+				(message) =>
+					message.role === "user" && message.content === "hello there",
+			),
+		).toHaveLength(1);
+
+		await act(async () => {
+			await current.removePromptInQueue("srv-1");
+		});
+		expect(
+			current.messages.filter(
+				(message) =>
+					message.role === "user" && message.content === "hello there",
+			),
+		).toHaveLength(0);
+
+		await act(async () => {
+			sendResolvers.forEach((resolve) => {
+				resolve({ sessionId: sid, ok: true, queued: true, promptsInQueue: [] });
+			});
+			await firstSend;
+			await secondSend;
+		});
+	});
+
 	it("resumes rendering when a queued prompt runs after an abort", async () => {
 		invokeMock.mockImplementation(
 			async (command: string, args?: Record<string, unknown>) => {

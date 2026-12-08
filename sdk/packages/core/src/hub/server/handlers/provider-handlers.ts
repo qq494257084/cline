@@ -100,6 +100,7 @@ const updateModelsSchema = z
 	.object({
 		providerId,
 		models: z.array(z.string()).optional(),
+		modelContextWindows: z.record(z.string(), z.number().positive()).optional(),
 	})
 	.strict();
 

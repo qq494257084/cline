@@ -118,7 +118,7 @@ import {
 	groupScheduledThreads,
 	groupThreadsByProject,
 	INITIAL_VISIBLE_THREAD_COUNT,
-	readSidebarSortModeFromWindow,
+	SIDEBAR_SORT_STORAGE_KEY,
 	type SidebarListRow,
 	type SidebarScheduleGroup,
 	type SidebarSortMode,
@@ -385,11 +385,15 @@ export function AgentSidebar({
 	const activeThread = activeSessionId ?? "";
 	const [filter, setFilter] = useState<FilterOption>("All");
 	const [sourceFilter, setSourceFilter] = useState(ALL_SESSION_SOURCES);
-	const [sortMode, setSortMode] = useState<SidebarSortMode>("time");
+	const [sortMode, setSortMode] = useState<SidebarSortMode>("project");
 	// Read after mount: the page is pre-rendered with the default, so reading
 	// localStorage during the first render would mismatch the server HTML.
+	// Only an explicit past choice overrides the project-grouped default.
 	useEffect(() => {
-		setSortMode(readSidebarSortModeFromWindow());
+		const stored = window.localStorage.getItem(SIDEBAR_SORT_STORAGE_KEY);
+		if (stored === "time" || stored === "project") {
+			setSortMode(stored);
+		}
 	}, []);
 	const [showMoreCount, setShowMoreCount] = useState(
 		INITIAL_VISIBLE_THREAD_COUNT,

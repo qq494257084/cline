@@ -135,11 +135,33 @@ export function coalesceOrphanReadRanges(input: unknown): unknown {
 	return input;
 }
 
+function unwrapRunCommandsArguments(input: unknown): unknown {
+	if (input === null || typeof input !== "object" || Array.isArray(input)) {
+		return input;
+	}
+	const record = input as Record<string, unknown>;
+	if (!("arguments" in record)) {
+		return input;
+	}
+	const raw = record.arguments;
+	if (typeof raw !== "string") {
+		return raw;
+	}
+	try {
+		return JSON.parse(raw);
+	} catch {
+		return raw;
+	}
+}
+
 export function normalizeRunCommandsInput(
 	input: unknown,
 ): Array<string | StructuredCommandInput> {
 	const commands = collectRunCommands(
-		validateWithZod(RunCommandsInputUnionSchema, input),
+		validateWithZod(
+			RunCommandsInputUnionSchema,
+			unwrapRunCommandsArguments(input),
+		),
 	);
 	// An empty list is well-formed but never a real request: nothing would
 	// run and the call would still report success. Fail it so the model sees

@@ -15,6 +15,7 @@ import type {
 	UseSessionHistoryResult,
 } from "@/hooks/use-session-history";
 import { MODEL_SELECTION_STORAGE_KEY } from "@/lib/model-selection";
+import { SIDEBAR_SORT_STORAGE_KEY } from "@/lib/sidebar-session-organization";
 import { TASK_WORKTREE_DELETE_WARNING } from "@/lib/work-in-selection";
 import { registerTaskWorktreeRoot } from "@/lib/workspace-paths";
 
@@ -101,9 +102,13 @@ function buttonWithText(text: string, rootNode: ParentNode = container) {
 
 async function switchToProjectSort(): Promise<void> {
 	// The sort control is a direct toggle: one click flips to project mode.
-	await click(
-		container.querySelector('[aria-label="Sort sessions: Time"]') as Element,
+	// The sidebar defaults to project mode, so the Time toggle can be absent.
+	const timeToggle = container.querySelector(
+		'[aria-label="Sort sessions: Time"]',
 	);
+	if (timeToggle) {
+		await click(timeToggle);
+	}
 	await vi.waitFor(() => {
 		expect(
 			container.querySelector('[aria-label="Sort sessions: Project"]'),
@@ -271,6 +276,7 @@ describe("AgentSidebar session organization", () => {
 	});
 
 	it("marks scheduled sessions with a clock icon in the row", async () => {
+		window.localStorage.setItem(SIDEBAR_SORT_STORAGE_KEY, "time");
 		const scheduled = {
 			...makeThread("alpha", 1),
 			source: "core",
@@ -344,6 +350,7 @@ describe("AgentSidebar session organization", () => {
 	});
 
 	it("folds a schedule's runs into one collapsible row", async () => {
+		window.localStorage.setItem(SIDEBAR_SORT_STORAGE_KEY, "time");
 		const run = (index: number) => ({
 			...makeThread("alpha", index),
 			title: "Report today's date to the user.",
@@ -492,7 +499,8 @@ describe("AgentSidebar session organization", () => {
 		expect(sessionIsVisible("Run 2")).toBe(true);
 	});
 
-	it("defaults to Pinned, Scheduled, and Tasks sections sorted by time", async () => {
+	it("honors a stored time sort with Pinned, Scheduled, and Tasks sections", async () => {
+		window.localStorage.setItem(SIDEBAR_SORT_STORAGE_KEY, "time");
 		const pinned = { ...makeThread("alpha", 1), pinned: true };
 		const scheduled = { ...makeThread("beta", 1), isScheduled: true };
 		const regular = makeThread("gamma", 1);
@@ -878,7 +886,8 @@ describe("AgentSidebar session organization", () => {
 		);
 	});
 
-	it("defaults to a time-sorted list and groups by project after switching sort", async () => {
+	it("honors a stored time-sorted list and groups by project after switching sort", async () => {
+		window.localStorage.setItem(SIDEBAR_SORT_STORAGE_KEY, "time");
 		const threads = [
 			...Array.from({ length: 35 }, (_, index) =>
 				makeThread("alpha", index + 1),
@@ -910,8 +919,8 @@ describe("AgentSidebar session organization", () => {
 			);
 		});
 
-		// The default view is a flat time-sorted list showing the first page
-		// of 30 rows.
+		// The stored time preference renders a flat time-sorted list showing
+		// the first page of 30 rows.
 		expect(
 			container.querySelector('[aria-label="Sort sessions: Time"]'),
 		).not.toBeNull();

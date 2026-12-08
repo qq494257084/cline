@@ -292,6 +292,7 @@
 	}
 
 	.cline-chat-disclosure-content-motion-inner {
+		position: relative;
 		min-height: 0;
 		overflow: hidden;
 	}
@@ -330,6 +331,68 @@
 		 * too faint for multi-line prose, so lean most of the way back toward
 		 * the body text color. */
 		color: color-mix(in oklab, var(--foreground) 75%, var(--muted-foreground));
+	}
+
+	/* Height-capped boxes (thinking prose, command output, tool text) offer a
+	 * hover-revealed toggle in their bottom-right corner that drops the cap, so
+	 * the whole box fits in one screenshot. It stays out of the layout until the
+	 * box is hovered, and out of the tab order until focused. */
+	.cline-chat-scroll-expand {
+		position: relative;
+	}
+
+	.cline-chat-scroll-expand-toggle {
+		position: absolute;
+		right: 0.5rem;
+		bottom: 0.5rem;
+		z-index: 1;
+		display: inline-flex;
+		width: 1.5rem;
+		height: 1.5rem;
+		align-items: center;
+		justify-content: center;
+		padding: 0;
+		border: 1px solid color-mix(in oklab, var(--border) 70%, transparent);
+		border-radius: calc(var(--radius) - 2px);
+		background: color-mix(in oklab, var(--background) 88%, transparent);
+		color: var(--muted-foreground);
+		font: inherit;
+		cursor: pointer;
+		opacity: 0;
+		pointer-events: none;
+		transition:
+			opacity 0.12s ease,
+			color 0.12s ease;
+	}
+
+	.cline-chat-scroll-expand:hover > .cline-chat-scroll-expand-toggle,
+	.cline-chat-scroll-expand:has(
+			> .cline-chat-scroll-expand-toggle:focus-visible
+		) {
+		opacity: 1;
+		pointer-events: auto;
+	}
+
+	.cline-chat-scroll-expand-toggle:hover {
+		color: var(--foreground);
+	}
+
+	.cline-chat-scroll-expand-toggle:focus-visible {
+		outline: 2px solid var(--ring);
+		outline-offset: -1px;
+	}
+
+	.cline-chat-scroll-expand-icon {
+		width: 0.875rem;
+		height: 0.875rem;
+	}
+
+	/* Touch hosts have no hover to reveal it with. */
+	@media (hover: none) {
+		.cline-chat-scroll-expand-toggle {
+			opacity: 1;
+			pointer-events: auto;
+		}
 	}
 
 	/* The reveal rule below is `.cline-chat-message:hover`, so hovering anywhere

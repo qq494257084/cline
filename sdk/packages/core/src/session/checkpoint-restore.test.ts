@@ -123,42 +123,42 @@ describe("applyCheckpointToWorktree", () => {
 		expect(readFileSync(join(dir, "untracked.txt"), "utf8")).toBe("keep me\n");
 	});
 
-	it("refuses to restore when commits were made after the checkpoint", async () => {
+	it("backs up commits made after the checkpoint and rewinds anyway", async () => {
 		writeFileSync(join(dir, "tracked.txt"), "checkpoint state\n", "utf8");
 		const checkpointRef = git(dir, [
 			"stash",
 			"create",
 			"checkpoint before edited run",
 		]);
+		const checkpointBase = git(dir, ["rev-parse", `${checkpointRef}^1`]);
 
 		writeFileSync(join(dir, "tracked.txt"), "committed later state\n", "utf8");
 		git(dir, ["add", "tracked.txt"]);
 		git(dir, ["commit", "-m", "commit after checkpoint"]);
 		const laterHead = git(dir, ["rev-parse", "HEAD"]);
-		writeFileSync(join(dir, "later-untracked.txt"), "keep me\n", "utf8");
 
-		await expect(
-			applyCheckpointToWorktree(dir, {
-				ref: checkpointRef,
-				createdAt: Date.now(),
-				runCount: 2,
-				kind: "stash",
-			}),
-		).rejects.toThrow(
-			/1 commit was added to the current branch after this checkpoint/,
-		);
+		await applyCheckpointToWorktree(dir, {
+			ref: checkpointRef,
+			createdAt: Date.now(),
+			runCount: 2,
+			kind: "stash",
+		});
 
-		// The refusal must leave the branch and worktree untouched.
-		expect(git(dir, ["rev-parse", "HEAD"])).toBe(laterHead);
+		// HEAD rewound to the checkpoint base, the checkpoint state restored.
+		expect(git(dir, ["rev-parse", "HEAD"])).toBe(checkpointBase);
 		expect(readFileSync(join(dir, "tracked.txt"), "utf8")).toBe(
-			"committed later state\n",
+			"checkpoint state\n",
 		);
-		expect(readFileSync(join(dir, "later-untracked.txt"), "utf8")).toBe(
-			"keep me\n",
-		);
+		// The dropped commit stays reachable through the private backup ref.
+		const tips = git(dir, [
+			"for-each-ref",
+			"--format=%(objectname)",
+			"refs/cline/reverted-branch-tips",
+		]);
+		expect(tips.split(/\r?\n/)).toContain(laterHead);
 	});
 
-	it("refuses to restore a commit checkpoint when HEAD has moved", async () => {
+	it("backs up and rewinds a commit checkpoint when HEAD has moved", async () => {
 		const checkpointRef = git(dir, ["rev-parse", "HEAD"]);
 		writeFileSync(join(dir, "tracked.txt"), "first later state\n", "utf8");
 		git(dir, ["add", "tracked.txt"]);
@@ -168,44 +168,52 @@ describe("applyCheckpointToWorktree", () => {
 		git(dir, ["commit", "-m", "second commit after checkpoint"]);
 		const laterHead = git(dir, ["rev-parse", "HEAD"]);
 
-		await expect(
-			applyCheckpointToWorktree(dir, {
-				ref: checkpointRef,
-				createdAt: Date.now(),
-				runCount: 1,
-				kind: "commit",
-			}),
-		).rejects.toThrow(
-			/2 commits were added to the current branch after this checkpoint/,
-		);
+		await applyCheckpointToWorktree(dir, {
+			ref: checkpointRef,
+			createdAt: Date.now(),
+			runCount: 1,
+			kind: "commit",
+		});
 
-		expect(git(dir, ["rev-parse", "HEAD"])).toBe(laterHead);
-		expect(readFileSync(join(dir, "tracked.txt"), "utf8")).toBe(
-			"second later state\n",
-		);
+		expect(git(dir, ["rev-parse", "HEAD"])).toBe(checkpointRef);
+		expect(readFileSync(join(dir, "tracked.txt"), "utf8")).toBe("base\n");
+		const tips = git(dir, [
+			"for-each-ref",
+			"--format=%(objectname)",
+			"refs/cline/reverted-branch-tips",
+		]);
+		expect(tips.split(/\r?\n/)).toContain(laterHead);
 	});
 
-	it("refuses to restore after the branch diverged from the checkpoint base", async () => {
+	it("backs up and rewinds after the branch diverged from the checkpoint base", async () => {
 		writeFileSync(join(dir, "tracked.txt"), "checkpoint state\n", "utf8");
 		const checkpointRef = git(dir, [
 			"stash",
 			"create",
 			"checkpoint before amend",
 		]);
+		const checkpointBase = git(dir, ["rev-parse", `${checkpointRef}^1`]);
 
 		git(dir, ["commit", "--amend", "--allow-empty", "-m", "amended initial"]);
 		const amendedHead = git(dir, ["rev-parse", "HEAD"]);
 
-		await expect(
-			applyCheckpointToWorktree(dir, {
-				ref: checkpointRef,
-				createdAt: Date.now(),
-				runCount: 1,
-				kind: "stash",
-			}),
-		).rejects.toThrow(/would be removed by the restore/);
+		await applyCheckpointToWorktree(dir, {
+			ref: checkpointRef,
+			createdAt: Date.now(),
+			runCount: 1,
+			kind: "stash",
+		});
 
-		expect(git(dir, ["rev-parse", "HEAD"])).toBe(amendedHead);
+		expect(git(dir, ["rev-parse", "HEAD"])).toBe(checkpointBase);
+		expect(readFileSync(join(dir, "tracked.txt"), "utf8")).toBe(
+			"checkpoint state\n",
+		);
+		const tips = git(dir, [
+			"for-each-ref",
+			"--format=%(objectname)",
+			"refs/cline/reverted-branch-tips",
+		]);
+		expect(tips.split(/\r?\n/)).toContain(amendedHead);
 	});
 
 	it("fully rewinds a snapshot checkpoint: untracked reverted, created-after removed, no apply conflict", async () => {

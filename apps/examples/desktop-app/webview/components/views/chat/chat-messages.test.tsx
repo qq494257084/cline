@@ -6,6 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage } from "@/lib/chat-schema";
 import { MAX_LIVE_COMMAND_OUTPUT_CHARS } from "@/lib/command-output";
 import { ChatMessages } from "./chat-messages";
+import {
+	type ProcessRowsCollapseCommand,
+	ProcessRowsCollapseProvider,
+} from "./messages/process-rows-collapse";
 
 // @pierre/diffs' custom element adopts constructable stylesheets, which jsdom
 // does not implement; without this the suite exits nonzero on an unhandled
@@ -80,6 +84,105 @@ describe("ChatMessages error action", () => {
 		);
 		await act(async () => button?.click());
 		expect(onClick).toHaveBeenCalledOnce();
+	});
+
+	it("renders a Retry action on the newest error message", async () => {
+		const onRetryLastPrompt = vi.fn();
+		await renderMessages(
+			[
+				{
+					id: "user-1",
+					sessionId: "session-1",
+					role: "user",
+					content: "Fix the bug",
+					createdAt: 1,
+				},
+				{
+					id: "error-1",
+					sessionId: "session-1",
+					role: "error",
+					content:
+						"The run failed: Model returned no content because the response was blocked by a content filter.",
+					createdAt: 2,
+				},
+			],
+			{ onRetryLastPrompt, status: "failed" },
+		);
+
+		const retryButton = [...container.querySelectorAll("button")].find(
+			(candidate) => candidate.textContent?.includes("Retry"),
+		);
+		expect(retryButton).toBeDefined();
+		await act(async () => retryButton?.click());
+		expect(onRetryLastPrompt).toHaveBeenCalledOnce();
+	});
+
+	it("renders Retry only on the newest error message", async () => {
+		await renderMessages(
+			[
+				{
+					id: "user-1",
+					sessionId: "session-1",
+					role: "user",
+					content: "Fix the bug",
+					createdAt: 1,
+				},
+				{
+					id: "error-old",
+					sessionId: "session-1",
+					role: "error",
+					content: "The run failed: earlier turn",
+					createdAt: 2,
+				},
+				{
+					id: "user-2",
+					sessionId: "session-1",
+					role: "user",
+					content: "Try again",
+					createdAt: 3,
+				},
+				{
+					id: "error-new",
+					sessionId: "session-1",
+					role: "error",
+					content: "The run failed: latest turn",
+					createdAt: 4,
+				},
+			],
+			{ onRetryLastPrompt: vi.fn(), status: "failed" },
+		);
+
+		const retryButtons = [...container.querySelectorAll("button")].filter(
+			(candidate) => candidate.textContent?.includes("Retry"),
+		);
+		expect(retryButtons).toHaveLength(1);
+	});
+
+	it("hides Retry while a run is active", async () => {
+		await renderMessages(
+			[
+				{
+					id: "user-1",
+					sessionId: "session-1",
+					role: "user",
+					content: "Fix the bug",
+					createdAt: 1,
+				},
+				{
+					id: "error-1",
+					sessionId: "session-1",
+					role: "error",
+					content: "The run failed: latest turn",
+					createdAt: 2,
+				},
+			],
+			{ onRetryLastPrompt: vi.fn(), status: "running" },
+		);
+
+		const retryButtons = [...container.querySelectorAll("button")].filter(
+			(candidate) => candidate.textContent?.includes("Retry"),
+		);
+		expect(retryButtons).toHaveLength(0);
 	});
 });
 
@@ -2715,5 +2818,290 @@ describe("ChatMessages last turn receipt", () => {
 			status: "running",
 		});
 		expect(receipts()).toHaveLength(0);
+	});
+});
+
+describe("ChatMessages bulk process-row collapse", () => {
+	const renderWithCollapse = async (
+		messages: ChatMessage[],
+		command: ProcessRowsCollapseCommand,
+	) => {
+		await act(async () => {
+			root.render(
+				<ProcessRowsCollapseProvider value={command}>
+					<ChatMessages
+						chatTransportState="connected"
+						error={null}
+						messages={messages}
+						onAnswerAskQuestion={vi.fn()}
+						onApproveToolApproval={vi.fn()}
+						onRejectToolApproval={vi.fn()}
+						pendingAskQuestions={[]}
+						pendingToolApprovals={[]}
+						sessionId="session-1"
+						status="completed"
+					/>
+				</ProcessRowsCollapseProvider>,
+			);
+		});
+	};
+
+	const toolExpanded = () =>
+		container
+			.querySelector("button.cline-chat-tool-trigger")
+			?.getAttribute("aria-expanded");
+
+	it("collapses and reopens a tool disclosure on command", async () => {
+		const messages: ChatMessage[] = [
+			{
+				id: "user-1",
+				sessionId: "session-1",
+				role: "user",
+				content: "Report",
+				createdAt: 1_000,
+			},
+			{
+				id: "tool-submit",
+				sessionId: "session-1",
+				role: "tool",
+				content: JSON.stringify({
+					toolName: "submit_and_exit",
+					input: { summary: "All good.", verified: true },
+					result: "All good.",
+				}),
+				createdAt: 2_000,
+			},
+		];
+
+		await renderWithCollapse(messages, { collapsed: false, version: 0 });
+		expect(toolExpanded()).toBe("true");
+
+		await renderWithCollapse(messages, { collapsed: true, version: 1 });
+		expect(toolExpanded()).toBe("false");
+
+		await renderWithCollapse(messages, { collapsed: false, version: 2 });
+		expect(toolExpanded()).toBe("true");
+	});
+
+	it("folds a settled run's work summary with the command", async () => {
+		const summary = "All healthy.";
+		const messages: ChatMessage[] = [
+			{
+				id: "user-1",
+				sessionId: "session-1",
+				role: "user",
+				content: "Check the feeds",
+				createdAt: 1_000,
+			},
+			{
+				id: "tool-read",
+				sessionId: "session-1",
+				role: "tool",
+				content: JSON.stringify({
+					toolName: "read_files",
+					input: { paths: ["feeds.json"] },
+					result: {},
+				}),
+				createdAt: 2_000,
+			},
+			{
+				id: "tool-submit",
+				sessionId: "session-1",
+				role: "tool",
+				content: JSON.stringify({
+					toolName: "submit_and_exit",
+					input: { summary, verified: true },
+					result: summary,
+				}),
+				createdAt: 3_000,
+			},
+			{
+				id: "user-2",
+				sessionId: "session-1",
+				role: "user",
+				content: "Thanks!",
+				createdAt: 4_000,
+			},
+		];
+		const workExpanded = () =>
+			container
+				.querySelector("button.cline-chat-work-trigger")
+				?.getAttribute("aria-expanded");
+
+		await renderWithCollapse(messages, { collapsed: false, version: 0 });
+		expect(workExpanded()).toBe("false");
+
+		await renderWithCollapse(messages, { collapsed: false, version: 1 });
+		expect(workExpanded()).toBe("true");
+
+		await renderWithCollapse(messages, { collapsed: true, version: 2 });
+		expect(workExpanded()).toBe("false");
+	});
+
+	it("collapses and reopens a thinking trace on command", async () => {
+		const messages: ChatMessage[] = [
+			{
+				id: "user-1",
+				sessionId: "session-1",
+				role: "user",
+				content: "Start",
+				createdAt: 1_000,
+			},
+			{
+				id: "think-1",
+				sessionId: "session-1",
+				role: "assistant",
+				content: "",
+				reasoning: "Weighing options",
+				createdAt: 2_000,
+			},
+			{
+				id: "answer-1",
+				sessionId: "session-1",
+				role: "assistant",
+				content: "Done.",
+				createdAt: 3_000,
+			},
+		];
+		const thinkingExpanded = () =>
+			container
+				.querySelector("button.cline-chat-reasoning-trigger")
+				?.getAttribute("aria-expanded");
+
+		await renderWithCollapse(messages, { collapsed: false, version: 0 });
+		expect(thinkingExpanded()).toBe("false");
+
+		await renderWithCollapse(messages, { collapsed: false, version: 1 });
+		expect(thinkingExpanded()).toBe("true");
+
+		await renderWithCollapse(messages, { collapsed: true, version: 2 });
+		expect(thinkingExpanded()).toBe("false");
+	});
+});
+
+describe("ChatMessages collapsed-mode process rows", () => {
+	const renderCollapsed = async (
+		messages: ChatMessage[],
+		command: ProcessRowsCollapseCommand,
+		status: Parameters<typeof ChatMessages>[0]["status"] = "running",
+	) => {
+		await act(async () => {
+			root.render(
+				<ProcessRowsCollapseProvider value={command}>
+					<ChatMessages
+						chatTransportState="connected"
+						error={null}
+						messages={messages}
+						onAnswerAskQuestion={vi.fn()}
+						onApproveToolApproval={vi.fn()}
+						onRejectToolApproval={vi.fn()}
+						pendingAskQuestions={[]}
+						pendingToolApprovals={[]}
+						sessionId="session-1"
+						status={status}
+					/>
+				</ProcessRowsCollapseProvider>,
+			);
+		});
+	};
+
+	// Each tool call returns an image, so both auto-open on arrival; the only
+	// thing deciding their disclosure is then the collapsed-mode rule.
+	const imageTool = (id: string, createdAt: number): ChatMessage => ({
+		id,
+		sessionId: "session-1",
+		role: "tool",
+		content: JSON.stringify({
+			toolName: "computer_use",
+			input: { action: "screenshot" },
+			result: [
+				{ type: "text", text: `captured ${id}` },
+				{ type: "image", data: "aGVsbG8=", mimeType: "image/png" },
+			],
+		}),
+		createdAt,
+	});
+	const messageSet = (): ChatMessage[] => [
+		{
+			id: "user-1",
+			sessionId: "session-1",
+			role: "user",
+			content: "Go",
+			createdAt: 1_000,
+		},
+		imageTool("tool-a", 2_000),
+		imageTool("tool-b", 3_000),
+	];
+	const expandedStates = () =>
+		[...container.querySelectorAll("button.cline-chat-tool-trigger")].map(
+			(element) => element.getAttribute("aria-expanded"),
+		);
+
+	it("keeps only the newest row expanded while collapsed", async () => {
+		await renderCollapsed(messageSet(), { collapsed: true, version: 1 });
+		expect(expandedStates()).toEqual(["false", "true"]);
+	});
+
+	it("leaves a row the reader opened by hand alone", async () => {
+		await renderCollapsed(messageSet(), { collapsed: true, version: 1 });
+		const [first] = container.querySelectorAll<HTMLButtonElement>(
+			"button.cline-chat-tool-trigger",
+		);
+		await act(async () => first.click());
+		expect(expandedStates()).toEqual(["true", "true"]);
+	});
+
+	it("leaves every row expanded when the mode is expanded", async () => {
+		await renderCollapsed(messageSet(), { collapsed: false, version: 1 });
+		expect(expandedStates()).toEqual(["true", "true"]);
+	});
+
+	const thinkingExpanded = () =>
+		container
+			.querySelector("button.cline-chat-reasoning-trigger")
+			?.getAttribute("aria-expanded");
+	const thinkingMessage = (): ChatMessage => ({
+		id: "think-1",
+		sessionId: "session-1",
+		role: "assistant",
+		content: "",
+		reasoning: "Weighing options",
+		createdAt: 2_000,
+	});
+
+	it("keeps the newest thinking trace expanded while collapsed", async () => {
+		await renderCollapsed(
+			[
+				{
+					id: "user-1",
+					sessionId: "session-1",
+					role: "user",
+					content: "Go",
+					createdAt: 1_000,
+				},
+				thinkingMessage(),
+			],
+			{ collapsed: true, version: 1 },
+		);
+		expect(thinkingExpanded()).toBe("true");
+	});
+
+	it("folds a thinking trace away once a newer row arrives", async () => {
+		await renderCollapsed(
+			[
+				{
+					id: "user-1",
+					sessionId: "session-1",
+					role: "user",
+					content: "Go",
+					createdAt: 1_000,
+				},
+				thinkingMessage(),
+				imageTool("tool-a", 3_000),
+			],
+			{ collapsed: true, version: 1 },
+		);
+		expect(thinkingExpanded()).toBe("false");
+		expect(expandedStates()).toEqual(["true"]);
 	});
 });

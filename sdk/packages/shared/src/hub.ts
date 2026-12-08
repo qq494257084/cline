@@ -633,6 +633,8 @@ export interface HubProviderSaveResult {
 export interface HubProviderModelsUpdateInput {
 	providerId: string;
 	models?: string[];
+	/** Per-model context-window overrides (modelId -> tokens) for manually added models. */
+	modelContextWindows?: Record<string, number>;
 }
 
 export interface HubProviderMutationResult {

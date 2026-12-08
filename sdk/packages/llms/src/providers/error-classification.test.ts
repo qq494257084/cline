@@ -1,3 +1,4 @@
+import { InvalidResponseDataError } from "@ai-sdk/provider";
 import {
 	APICallError,
 	NoOutputGeneratedError,
@@ -447,6 +448,31 @@ describe("isRetryableProviderError", () => {
 		it("retries OpenRouter's bare mid-stream 'Provider returned error' string", () => {
 			expect(isRetryableProviderError("Provider returned error")).toBe(true);
 		});
+
+		it("retries a stream that ended without a finish reason (flattened message)", () => {
+			expect(
+				isRetryableProviderError(
+					"Response stream ended without a finish reason.",
+				),
+			).toBe(true);
+		});
+
+		it("retries the openai-compatible InvalidResponseDataError emitted on a finishless stream", () => {
+			expect(
+				isRetryableProviderError(
+					new InvalidResponseDataError({
+						data: undefined,
+						message: "Response stream ended without a finish reason.",
+					}),
+				),
+			).toBe(true);
+		});
+
+		it("retries a bare transport failure with no status", () => {
+			expect(isRetryableProviderError("fetch failed: socket closed")).toBe(
+				true,
+			);
+		});
 	});
 
 	describe("not retryable", () => {
@@ -473,14 +499,9 @@ describe("isRetryableProviderError", () => {
 			).toBe(false);
 		});
 
-		it("does not retry a bare transport failure with no status", () => {
-			expect(isRetryableProviderError("fetch failed: socket closed")).toBe(
-				false,
-			);
-		});
-
-		it("returns false for undefined", () => {
+		it("returns false for undefined or null", () => {
 			expect(isRetryableProviderError(undefined)).toBe(false);
+			expect(isRetryableProviderError(null)).toBe(false);
 		});
 	});
 
@@ -499,12 +520,12 @@ describe("isRetryableProviderError", () => {
 			expect(isRetryableProviderError(retryErrorEndingIn(last))).toBe(false);
 		});
 
-		it("does not let an earlier 429 make a final statusless transport failure retryable", () => {
+		it("retries a final statusless transport failure despite an earlier 429", () => {
 			expect(
 				isRetryableProviderError(
 					retryErrorEndingIn(new Error("connection reset by peer")),
 				),
-			).toBe(false);
+			).toBe(true);
 		});
 
 		it("still retries when the final attempt itself is a 5xx", () => {
@@ -541,14 +562,19 @@ describe("isRetryableBeyondSdkRetries", () => {
 			true,
 		);
 		expect(isRetryableBeyondSdkRetries("Provider returned error")).toBe(true);
+		expect(
+			isRetryableBeyondSdkRetries(
+				"Response stream ended without a finish reason.",
+			),
+		).toBe(true);
 	});
 
 	it("still refuses permanent failures", () => {
 		expect(
 			isRetryableBeyondSdkRetries(apiCallError(401, "Invalid API Key")),
 		).toBe(false);
-		expect(isRetryableBeyondSdkRetries("fetch failed: socket closed")).toBe(
-			false,
-		);
+		expect(
+			isRetryableBeyondSdkRetries(apiCallError(404, "model not found")),
+		).toBe(false);
 	});
 });

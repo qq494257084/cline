@@ -100,6 +100,20 @@ const compileDesktopCli = async (
 	return outfile;
 };
 
+// bun's `$` shell refuses argv carrying cmd.exe special characters on Windows,
+// and the telemetry defines embed quotes, so spawn the bun binary directly.
+const runBunBuild = async (args: string[]): Promise<void> => {
+	const proc = Bun.spawn([process.execPath, "build", ...args], {
+		stdin: "inherit",
+		stdout: "inherit",
+		stderr: "inherit",
+	});
+	const exitCode = await proc.exited;
+	if (exitCode !== 0) {
+		throw new Error(`bun build failed with exit code ${exitCode}`);
+	}
+};
+
 const bundleDesktopBackend = async (): Promise<void> => {
 	// Telemetry config must be inlined into the bundle: a packaged app launched
 	// from Finder/the Dock has no OTEL_* env at runtime, so without this the
@@ -114,7 +128,16 @@ const bundleDesktopBackend = async (): Promise<void> => {
 	});
 	const defines = telemetryDefineArgs();
 	const metafile = inputListPath("backend").replace(/\.json$/, ".meta.json");
-	await $`bun build ./sidecar/index.ts --target bun --minify ${defines} --outfile ${DESKTOP_BACKEND_BUNDLE} --metafile=${metafile}`;
+	await runBunBuild([
+		"./sidecar/index.ts",
+		"--target",
+		"bun",
+		"--minify",
+		...defines,
+		"--outfile",
+		DESKTOP_BACKEND_BUNDLE,
+		`--metafile=${metafile}`,
+	]);
 	const { inputs } = JSON.parse(readFileSync(metafile, "utf8")) as {
 		inputs: Record<string, unknown>;
 	};

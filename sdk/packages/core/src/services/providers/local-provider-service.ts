@@ -77,6 +77,10 @@ export interface UpdateLocalProviderRequest {
 	headers?: Record<string, string> | null;
 	timeoutMs?: number | null;
 	models?: string[];
+	// Optional per-model context-window overrides (modelId -> tokens) supplied when
+	// a user manually adds a model id that the catalog does not describe, so the
+	// context-window indicator and compaction budgeting have a size to work from.
+	modelContextWindows?: Record<string, number>;
 	defaultModelId?: string | null;
 	modelsSourceUrl?: string | null;
 	protocol?: ProviderProtocol | null;
@@ -862,6 +866,28 @@ async function prepareProviderUpdate(
 		}
 	}
 
+	const builtModels = buildProviderModels(modelIds, existingEntry.models);
+	// Apply user-supplied context windows for manually-added models so the entry
+	// carries a size the context-window indicator and compaction budgeting need.
+	if (request.modelContextWindows) {
+		for (const [modelId, contextWindow] of Object.entries(
+			request.modelContextWindows,
+		)) {
+			const existing = builtModels[modelId];
+			if (
+				existing &&
+				typeof contextWindow === "number" &&
+				Number.isFinite(contextWindow) &&
+				contextWindow > 0
+			) {
+				builtModels[modelId] = {
+					...existing,
+					contextWindow,
+					maxInputTokens: existing.maxInputTokens ?? contextWindow,
+				};
+			}
+		}
+	}
 	modelsState.providers[providerId] = {
 		provider: {
 			name: providerName,
@@ -872,7 +898,7 @@ async function prepareProviderUpdate(
 			capabilities,
 			modelsSourceUrl: nextModelsSourceUrl,
 		},
-		models: buildProviderModels(modelIds, existingEntry.models),
+		models: builtModels,
 		discoveredModelIds: nextModelsSourceUrl
 			? shouldRecomputeModels
 				? modelIds.filter((id) => !explicitModels.includes(id))

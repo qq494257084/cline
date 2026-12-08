@@ -213,18 +213,19 @@ describe("openai-compatible wire format (openrouter / cline / custom endpoints)"
 		expect(hasTextDelta(events, "hello")).toBe(true);
 	});
 
-	it("surfaces a filtered empty turn as content-filter without retrying", async () => {
+	it("surfaces a filtered empty turn as content-filter after the model-layer retries are exhausted", async () => {
 		const filteredSse =
 			chunk({ role: "assistant", content: "" }) +
 			chunk({}, "content_filter") +
 			"data: [DONE]\n\n";
 		const { fetchMock, events } = await run([filteredSse]);
 
-		// Retrying a filtered turn just re-bills the same refusal, so the
-		// middleware must let it through on the first attempt...
-		expect(fetchMock).toHaveBeenCalledTimes(1);
+		// Relay-style endpoints block intermittently, so the model layer retries
+		// the identical request (default budget: 3 attempts) before giving up; a
+		// deterministic filter exhausts the budget and surfaces unchanged.
+		expect(fetchMock).toHaveBeenCalledTimes(3);
 		expect(events.some((event) => event.type === "text-delta")).toBe(false);
-		// ...and the reason must survive as its own finish reason. Collapsed
+		// The reason must survive as its own finish reason. Collapsed
 		// into "stop" (the old behaviour) this became "Model returned empty
 		// response", telling the user to retry something that cannot succeed.
 		expect(finishEvents(events)).toEqual([

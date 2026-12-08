@@ -150,9 +150,11 @@ export const MessageBubble = memo(function MessageBubble({
 	isLastAssistantMessage = false,
 	followsWorkingRows = false,
 	onFixCredentials,
+	onRetryLastPrompt,
 	reasoningContent,
 	reasoningRedacted,
 	thoughtDurationMilliseconds,
+	activeProcessRowId,
 }: {
 	agentRole: AgentMessageRole;
 	message: ChatMessage;
@@ -187,9 +189,14 @@ export const MessageBubble = memo(function MessageBubble({
 	/** Opens the page where the credentials of a failed turn's provider can
 	 * be fixed (Settings → Account for Cline, Settings → Providers otherwise). */
 	onFixCredentials?: (target: "account" | "models") => void;
+	/** Resends the last user prompt unchanged: the failed turn is replaced by a
+	 * fresh run over the same transcript context. */
+	onRetryLastPrompt?: () => void | Promise<void>;
 	reasoningContent: string;
 	reasoningRedacted: boolean;
 	thoughtDurationMilliseconds?: number;
+	/** Id of the newest live process row, so only it stays auto-expanded. */
+	activeProcessRowId?: string | null;
 }) {
 	const isUser = message.role === "user";
 	const isError = message.role === "error";
@@ -276,6 +283,7 @@ export const MessageBubble = memo(function MessageBubble({
 					<ReasoningBlock
 						content={reasoningContent}
 						durationMilliseconds={thoughtDurationMilliseconds}
+						isActiveProcessRow={message.id === activeProcessRowId}
 						redacted={reasoningRedacted}
 						streaming={isStreaming}
 					/>
@@ -309,16 +317,28 @@ export const MessageBubble = memo(function MessageBubble({
 					</div>
 				) : null}
 
-				{credentialAction ? (
-					<div>
-						<Button
-							onClick={() => onFixCredentials?.(credentialAction.target)}
-							size="sm"
-							type="button"
-							variant="outline"
-						>
-							{credentialAction.label}
-						</Button>
+				{isError && (credentialAction || onRetryLastPrompt) ? (
+					<div className="flex flex-wrap gap-2">
+						{credentialAction ? (
+							<Button
+								onClick={() => onFixCredentials?.(credentialAction.target)}
+								size="sm"
+								type="button"
+								variant="outline"
+							>
+								{credentialAction.label}
+							</Button>
+						) : null}
+						{onRetryLastPrompt ? (
+							<Button
+								onClick={() => void onRetryLastPrompt()}
+								size="sm"
+								type="button"
+								variant="outline"
+							>
+								Retry
+							</Button>
+						) : null}
 					</div>
 				) : null}
 			</MessageContent>

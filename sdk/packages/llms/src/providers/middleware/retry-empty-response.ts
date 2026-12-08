@@ -59,8 +59,15 @@
 //     producing anything.
 //   * Turns that finish with an error or hit the token limit are passed
 //     through unchanged (retrying wouldn't help and could mask the cause).
-//   * Provider-reported in-band `error` parts accept the attempt and pass
-//     through — they are business errors, not transport failures.
+//   * An in-band `error` part that arrives BEFORE any model output is held
+//     back and retried like an empty response (same attempt budget): the
+//     AI SDK vendors emit exactly this shape when the response stream dies
+//     without a finish reason (openai-compatible) or when an upstream relay
+//     fails mid-stream (OpenRouter), and since nothing was emitted yet, a
+//     discarded attempt is invisible. Deterministic failures exhaust the
+//     budget and surface the error part unchanged. An `error` part AFTER
+//     output has flowed still passes through live — resuming mid-content
+//     would replay text the consumer already saw.
 //   * A successfully retried failure never reaches `streamText`, so no
 //     `onError`/`captureSdkError`/`task.provider_api_error` fires for it;
 //     an exhausted or non-retryable failure rejects the stream exactly as
@@ -179,12 +186,21 @@ export function isTransientNetworkError(error: unknown): boolean {
 }
 
 /**
- * Finish reasons that indicate a "normal" completion where an empty body is a
- * transient provider glitch worth retrying. `error` (upstream failure),
- * `length` (token limit — retrying re-hits it), and `content-filter` are left
- * alone.
+ * Finish reasons that indicate a "normal" completion where an empty body is
+ * worth retrying. `error` (upstream failure) and `length` (token limit —
+ * retrying re-hits it) stay excluded. `content-filter` retries because
+ * Gemini-backed OpenAI-compatible gateways (and multi-backend relays in
+ * front of them) block intermittently: the identical request often passes
+ * on a later attempt. A deterministic filter still exhausts the attempt
+ * budget and surfaces the original finish unchanged, so end-to-end behavior
+ * for permanently blocked content is identical to today.
  */
-const RETRYABLE_FINISH_REASONS = new Set(["stop", "other", "unknown"]);
+const RETRYABLE_FINISH_REASONS = new Set([
+	"stop",
+	"other",
+	"unknown",
+	"content-filter",
+]);
 
 type FinishPart = Extract<LanguageModelV4StreamPart, { type: "finish" }>;
 
@@ -313,6 +329,9 @@ export function createRetryEmptyResponseMiddleware(
 						const buffered: LanguageModelV4StreamPart[] = [];
 						let accepted = false;
 						let pendingFinish: FinishPart | null = null;
+						// Error of a pre-content `error` part; held back with the part so
+						// the completed attempt can decide retry vs. pass-through.
+						let pendingError: unknown;
 						let streamFailure: unknown;
 						let streamFailed = false;
 
@@ -328,16 +347,27 @@ export function createRetryEmptyResponseMiddleware(
 									pendingFinish = value;
 									continue;
 								}
+								if (value.type === "error" && !accepted) {
+									// Held back: an error before any content means the
+									// stream died (no finish reason, upstream relay
+									// failure), not that the model answered. Retry
+									// eligibility is decided once the attempt ends;
+									// a later content part still accepts the attempt
+									// and flushes this part through, and an error that
+									// arrives after content streams through live below.
+									pendingError = value.error;
+									buffered.push(value);
+									continue;
+								}
 								if (!accepted) {
 									const kind = classifyModelStreamPart(value);
 									if (
 										kind === "converted-content" ||
-										kind === "unsupported-output" ||
-										kind === "error"
+										kind === "unsupported-output"
 									) {
-										// The model produced output (or a real
-										// error): accept this attempt, flush what
-										// was buffered, and go live.
+										// The model produced output: accept this
+										// attempt, flush what was buffered, and go
+										// live.
 										accepted = true;
 										for (const part of buffered) {
 											controller.enqueue(part);
@@ -420,9 +450,15 @@ export function createRetryEmptyResponseMiddleware(
 
 						const finishReason =
 							pendingFinish?.finishReason.unified ?? "unknown";
+						// A pre-content stream error retries like an empty response:
+						// the attempt produced nothing the consumer saw, so discarding
+						// it is invisible. Every error class takes the retry — the
+						// attempt budget bounds the cost of retrying a deterministic
+						// failure, which then surfaces unchanged.
 						const canRetry =
 							attempt < maxAttempts &&
-							RETRYABLE_FINISH_REASONS.has(finishReason);
+							(RETRYABLE_FINISH_REASONS.has(finishReason) ||
+								pendingError !== undefined);
 
 						if (!canRetry) {
 							// Out of retries (or a non-retryable finish): surface
@@ -446,14 +482,26 @@ export function createRetryEmptyResponseMiddleware(
 						}
 
 						response.headers = undefined;
-						logger?.log?.("Model returned an empty response; retrying", {
-							severity: "warn",
-							provider: model.provider,
-							modelId: model.modelId,
-							attempt,
-							maxAttempts,
-							finishReason,
-						});
+						logger?.log?.(
+							pendingError !== undefined
+								? "Model stream failed before any output; retrying"
+								: "Model returned an empty response; retrying",
+							{
+								severity: "warn",
+								provider: model.provider,
+								modelId: model.modelId,
+								attempt,
+								maxAttempts,
+								...(pendingError !== undefined
+									? {
+											error:
+												pendingError instanceof Error
+													? pendingError.message
+													: String(pendingError),
+										}
+									: { finishReason }),
+							},
+						);
 
 						if (retryDelayMs > 0) {
 							await sleep(retryDelayMs, abortSignal);

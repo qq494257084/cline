@@ -203,13 +203,97 @@ describe("createRetryEmptyResponseMiddleware", () => {
 		expect(parts.filter((p) => p.type === "finish")).toHaveLength(1);
 	});
 
-	it("does not retry when the turn surfaced an error", async () => {
+	it("retries an empty turn blocked by a content filter and recovers", async () => {
+		const doStream = vi
+			.fn()
+			.mockResolvedValueOnce(streamOf([streamStart, finish("content-filter")]))
+			.mockResolvedValueOnce(streamOf(textParts));
+		const parts = await collect(await run(doStream));
+		expect(doStream).toHaveBeenCalledTimes(2);
+		expect(
+			parts.some((p) => p.type === "text-delta" && p.delta === "hello"),
+		).toBe(true);
+		expect(parts.filter((p) => p.type === "finish")).toHaveLength(1);
+	});
+
+	it("surfaces the content-filter finish after retries are exhausted", async () => {
+		const doStream = vi.fn(async () =>
+			streamOf([streamStart, finish("content-filter")]),
+		);
+		const parts = await collect(await run(doStream, { maxAttempts: 3 }));
+		expect(doStream).toHaveBeenCalledTimes(3);
+		const finishPart = parts.find((p) => p.type === "finish") as Extract<
+			LanguageModelV4StreamPart,
+			{ type: "finish" }
+		>;
+		expect(finishPart.finishReason.unified).toBe("content-filter");
+		expect(parts.some((p) => p.type === "text-delta")).toBe(false);
+	});
+
+	it("retries a pre-content stream error and recovers", async () => {
+		const doStream = vi
+			.fn()
+			.mockResolvedValueOnce(
+				streamOf([streamStart, { type: "error", error: "boom" }, finish()]),
+			)
+			.mockResolvedValueOnce(streamOf(textParts));
+		const parts = await collect(await run(doStream));
+		expect(doStream).toHaveBeenCalledTimes(2);
+		// The discarded error attempt leaves nothing behind.
+		expect(parts.some((p) => p.type === "error")).toBe(false);
+		expect(
+			parts.some((p) => p.type === "text-delta" && p.delta === "hello"),
+		).toBe(true);
+		expect(parts.filter((p) => p.type === "finish")).toHaveLength(1);
+	});
+
+	it("retries the openai-compatible finishless-stream shape (error part + synthesized error finish)", async () => {
+		const doStream = vi
+			.fn()
+			.mockResolvedValueOnce(
+				streamOf([
+					streamStart,
+					{
+						type: "error",
+						error: new Error("Response stream ended without a finish reason."),
+					},
+					finish("error"),
+				]),
+			)
+			.mockResolvedValueOnce(streamOf(textParts));
+		const parts = await collect(await run(doStream));
+		expect(doStream).toHaveBeenCalledTimes(2);
+		expect(parts.some((p) => p.type === "error")).toBe(false);
+		expect(
+			parts.some((p) => p.type === "text-delta" && p.delta === "hello"),
+		).toBe(true);
+	});
+
+	it("surfaces the error part after retries are exhausted", async () => {
 		const doStream = vi.fn(async () =>
 			streamOf([streamStart, { type: "error", error: "boom" }, finish()]),
 		);
-		const parts = await collect(await run(doStream));
-		expect(doStream).toHaveBeenCalledTimes(1);
+		const parts = await collect(await run(doStream, { maxAttempts: 3 }));
+		expect(doStream).toHaveBeenCalledTimes(3);
 		expect(parts.some((p) => p.type === "error")).toBe(true);
+		expect(parts.filter((p) => p.type === "finish")).toHaveLength(1);
+	});
+
+	it("passes an error part through without retry once content has flowed", async () => {
+		const parts: LanguageModelV4StreamPart[] = [
+			streamStart,
+			{ type: "text-start", id: "t" },
+			{ type: "text-delta", id: "t", delta: "hello" },
+			{ type: "error", error: "boom" },
+			finish(),
+		];
+		const doStream = vi.fn(async () => streamOf(parts));
+		const out = await collect(await run(doStream));
+		expect(doStream).toHaveBeenCalledTimes(1);
+		expect(
+			out.some((p) => p.type === "text-delta" && p.delta === "hello"),
+		).toBe(true);
+		expect(out.some((p) => p.type === "error")).toBe(true);
 	});
 
 	it("logs a warning on each retry", async () => {

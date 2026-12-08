@@ -1848,6 +1848,7 @@ describe("SessionRuntime real AgentRuntime smoke", () => {
 							type: "finish" as const,
 							reason: "error" as const,
 							error: "upstream failed",
+							errorRetryable: false,
 						};
 						return;
 					}
@@ -1933,6 +1934,9 @@ describe("SessionRuntime real AgentRuntime smoke", () => {
 						type: "finish" as const,
 						reason: "error" as const,
 						error: "upstream failed after tool result",
+						// Keep this focused on error presentation: without the flag the
+						// run-level stream-error recovery would back off and re-issue.
+						errorRetryable: false,
 					};
 				})();
 			},

@@ -557,6 +557,30 @@ function buildVertexModels(): Record<string, ModelInfo> {
 	};
 }
 
+/**
+ * Source the Qwen models from the 302.ai aggregator catalog section, which
+ * bakes them in with full metadata (context window, capabilities, pricing).
+ *
+ * The generated catalog has no dedicated "qwen" section because models.dev's
+ * qwen provider is not listed in PROVIDER_IDS_MAP, so `modelsProviderId:
+ * "qwen"` resolves to an empty record. A normal install recovers the models via
+ * the runtime models.dev fetch, but that silently fails offline or behind a
+ * region-restricted network (failOnError is false), leaving only the synthetic
+ * default model with no context window — which hides the context-window
+ * indicator and starves compaction budgeting. Reading the already-generated
+ * qwen entries by id keeps the model metadata available without a network call.
+ */
+function buildQwenModels(): Record<string, ModelInfo> {
+	const source = generatedModels("302ai");
+	const models: Record<string, ModelInfo> = {};
+	for (const [modelId, info] of Object.entries(source)) {
+		if (/^qwen/i.test(modelId)) {
+			models[modelId] = info;
+		}
+	}
+	return models;
+}
+
 function fallbackModelInfo(id: string, spec?: BuiltinSpec): ModelInfo {
 	const info: ModelInfo = {
 		id,
@@ -746,8 +770,7 @@ const cline = createClineLikeSpec({
 	// A new user has no credits yet, so the offline default is the first free
 	// model. Core's resolveClineDefaultModelId prefers the live feed's first free.
 	defaultModelId:
-		GENERATED_CLINE_RECOMMENDED_MODELS.free?.[0]?.id ??
-		CLINE_DEFAULT_MODEL_ID,
+		GENERATED_CLINE_RECOMMENDED_MODELS.free?.[0]?.id ?? CLINE_DEFAULT_MODEL_ID,
 	defaults: {
 		options: {
 			onResponseError: async (response: Response) => {
@@ -989,6 +1012,7 @@ const OPENAI_COMPATIBLE_SPEC_OVERRIDES: BuiltinSpecOverride[] = [
 		defaultModelId: "qwen-plus-latest",
 		apiKeyEnv: ["QWEN_API_KEY"],
 		modelsProviderId: "qwen",
+		modelsFactory: buildQwenModels,
 		defaults: { baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
 		apiLineBaseUrls: QWEN_API_LINE_BASE_URLS,
 		configFields: QWEN_CONFIG_FIELDS,

@@ -32,6 +32,7 @@ import {
 	isHubLockHeldError,
 	resolveHubInstanceLockPath,
 } from "../discovery/instance-lock";
+import { decodeHubFrameToString } from "../frame-codec";
 import { BrowserWebSocketHubAdapter } from "./browser-websocket";
 import { logHubMessage } from "./hub-server-logging";
 import type {
@@ -104,9 +105,12 @@ function wrapWsSocket(socket: NodeWebSocketLike) {
 			listener: (...args: never[]) => void,
 		): void {
 			if (type === "message") {
+				// Gzip-compressed binary frames from capable clients are
+				// decompressed here (see frame-codec); plain string frames pass
+				// through unchanged so old clients keep working.
 				socket.on("message", (data: unknown) => {
 					(listener as (event: { data: string }) => void)({
-						data: decodeSocketData(data),
+						data: decodeHubFrameToString(data),
 					});
 				});
 				return;

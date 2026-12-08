@@ -592,7 +592,27 @@ function dispatchCoreLog(chunk: string): void {
 // Hook
 // ---------------------------------------------------------------------------
 
-export function useChatSession(environmentId: string) {
+/**
+ * App-owned, pane-surviving store for the live UI state of sessions whose turn
+ * is still running. `ChatThreadPane` is keyed by thread id, so switching to a
+ * different session unmounts the current pane and destroys any per-instance
+ * cache. The optimistic user bubble and busy status of an in-flight turn are
+ * not persisted until the turn completes, so without a store that outlives the
+ * pane, switching away and back loses the running turn's view. The pane writes
+ * here on unmount and reads here (via `hydrateSession`) on remount.
+ */
+export interface LiveSessionCache {
+	messagesBySession: Record<string, ChatMessage[]>;
+	statusBySession: Record<string, ChatSessionStatus>;
+	outstandingBySession: Record<string, Set<string>>;
+	queuedBubblesBySession: Record<string, Set<string>>;
+	queueEntriesBySession: Record<string, Array<[string, string, string]>>;
+}
+
+export function useChatSession(
+	environmentId: string,
+	liveCache?: LiveSessionCache,
+) {
 	const subscribeToEnvironment = useCallback(
 		(name: string, listener: (payload: unknown) => void) =>
 			desktopClient.subscribe(name, (payload) => {
@@ -664,6 +684,21 @@ export function useChatSession(environmentId: string) {
 		[],
 	);
 	const messagesRef = useRef<ChatMessage[]>([]);
+	// Per-session snapshot of live UI state captured right before the user
+	// switches away. Without this, `hydrateSession` overwrites `messages`
+	// with the newly loaded session's history and the optimistic user
+	// bubble of a still-running turn evaporates; switching back cannot
+	// recover it because the sidecar hasn't persisted it yet.
+	const liveMessagesBySessionRef = useRef<Record<string, ChatMessage[]>>(
+		liveCache?.messagesBySession ?? {},
+	);
+	const statusBySessionRef = useRef<Record<string, ChatSessionStatus>>(
+		liveCache?.statusBySession ?? {},
+	);
+	const outstandingOptimisticBySessionRef = useRef<Record<string, Set<string>>>(
+		liveCache?.outstandingBySession ?? {},
+	);
+	const statusRef = useRef<ChatSessionStatus>("idle");
 	// When the last chat_event chunk for the active session arrived. The
 	// stale-stream fallback below only polls while this stays quiet.
 	const lastLiveChunkAtRef = useRef(0);
@@ -685,6 +720,31 @@ export function useChatSession(environmentId: string) {
 	// double-invoked updater needs this memo to reach the same result on its
 	// re-run instead of appending a duplicate bubble.
 	const rekeyedOptimisticIdByMessageIdRef = useRef<Record<string, string>>({});
+	// Unacknowledged optimistic queue entries, keyed by their local id. Server
+	// snapshots arrive out of order (a pre-enqueue snapshot can trail the send),
+	// and a wholesale replace would drop the entry the banner just showed —
+	// leaving the queued message invisible everywhere until the turn drains.
+	// Merge helpers keep these until a snapshot or queued-start event proves
+	// the runtime holds the same prompt.
+	const optimisticQueueEntriesRef = useRef<Map<string, string>>(new Map());
+	// The transcript bubble drawn alongside an optimistic queue entry, so
+	// deleting or acknowledging the entry can retract exactly that bubble.
+	const optimisticQueueBubbleRef = useRef<Map<string, string>>(new Map());
+	// Ids of transcript bubbles drawn for queued sends. chat_done clears the
+	// outstanding registry (it exists to stop cross-turn re-keying of *direct*
+	// sends), but a queued prompt drains only after the current turn's done
+	// event, so its own bubble must stay re-keyable — otherwise the drain
+	// event appends a duplicate row at the end of the transcript.
+	const queuedOptimisticBubbleIdsRef = useRef<Set<string>>(new Set());
+	// Per-session caches for the queued-send registries, so switching sessions
+	// mid-drain neither strands the bubble in the wrong transcript nor loses
+	// the ability to re-key it when the drain event finally arrives.
+	const queuedOptimisticBySessionRef = useRef<Record<string, Set<string>>>(
+		liveCache?.queuedBubblesBySession ?? {},
+	);
+	const optimisticQueueBySessionRef = useRef<
+		Record<string, Array<[string, string, string]>>
+	>(liveCache?.queueEntriesBySession ?? {});
 	const liveToolInputsRef = useRef<Record<string, unknown>>({});
 	const activeSessionIdRef = useRef<string | null>(null);
 	const providerIdRef = useRef(config.provider);
@@ -758,6 +818,48 @@ export function useChatSession(environmentId: string) {
 	useEffect(() => {
 		activeSessionIdRef.current = sessionId;
 	}, [sessionId]);
+	// Capture the running session's live UI state into the pane-surviving cache
+	// when this pane unmounts (switching to another session remounts it under a
+	// new key). Without this, the in-flight optimistic bubble + busy status are
+	// lost with the instance and switching back cannot re-render the turn. The
+	// restore path in `hydrateSession` reads these back and re-attaches.
+	useEffect(() => {
+		return () => {
+			const sid = activeSessionIdRef.current;
+			if (!sid) return;
+			const hasOutstanding = outstandingOptimisticUserIdsRef.current.size > 0;
+			if (!BUSY_STATUSES.has(statusRef.current) && !hasOutstanding) return;
+			liveMessagesBySessionRef.current[sid] = messagesRef.current.filter(
+				(message) =>
+					message.sessionId === sid || message.sessionId === undefined,
+			);
+			statusBySessionRef.current[sid] = statusRef.current;
+			if (hasOutstanding) {
+				outstandingOptimisticBySessionRef.current[sid] = new Set(
+					outstandingOptimisticUserIdsRef.current,
+				);
+			}
+			if (queuedOptimisticBubbleIdsRef.current.size > 0) {
+				queuedOptimisticBySessionRef.current[sid] = new Set(
+					queuedOptimisticBubbleIdsRef.current,
+				);
+			}
+			if (optimisticQueueEntriesRef.current.size > 0) {
+				optimisticQueueBySessionRef.current[sid] = Array.from(
+					optimisticQueueEntriesRef.current.entries(),
+				).map(
+					([id, content]) =>
+						[id, content, optimisticQueueBubbleRef.current.get(id) ?? ""] as [
+							string,
+							string,
+							string,
+						],
+				);
+			}
+		};
+		// Refs are stable; the cleanup must run only on unmount.
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, []);
 	useEffect(() => {
 		setCompactionSessionId((current) =>
 			current === sessionId && BUSY_STATUSES.has(status) ? current : null,
@@ -769,6 +871,9 @@ export function useChatSession(environmentId: string) {
 	useEffect(() => {
 		messagesRef.current = messages;
 	}, [messages]);
+	useEffect(() => {
+		statusRef.current = status;
+	}, [status]);
 	useEffect(() => {
 		providerIdRef.current = config.provider;
 		providerAuthRef.current = config.providerAuth;
@@ -1212,6 +1317,75 @@ export function useChatSession(environmentId: string) {
 		},
 		[setPromptsInQueue],
 	);
+
+	// Merge a server queue snapshot over the local list, keeping optimistic
+	// entries the snapshot has not acknowledged yet (matched by display content,
+	// since the runtime assigns its own ids). Without this, one late pre-enqueue
+	// snapshot silently erases a just-queued message from the composer.
+	const mergePromptsInQueueSnapshot = useCallback(
+		(items: PromptInQueue[]) => {
+			const acknowledged = new Set(
+				items.map((item) => formatDisplayUserInput(item.prompt.trim())),
+			);
+			const kept = promptsInQueueRef.current.filter((item) => {
+				const content = formatDisplayUserInput(item.prompt.trim());
+				if (acknowledged.has(content)) {
+					optimisticQueueEntriesRef.current.delete(item.id);
+					return false;
+				}
+				return optimisticQueueEntriesRef.current.has(item.id);
+			});
+			const merged = [...items, ...kept];
+			promptsInQueueRef.current = merged;
+			setPromptsInQueue(merged);
+		},
+		[setPromptsInQueue],
+	);
+
+	// Drop an unacknowledged optimistic queue entry. When asked, also retract
+	// the transcript bubble drawn for it (failed send, user removal from the
+	// queue banner) so neither lingers as a phantom.
+	const dropOptimisticQueueEntry = useCallback(
+		(queuedId: string | null, retractBubble: boolean) => {
+			if (!queuedId) return;
+			optimisticQueueEntriesRef.current.delete(queuedId);
+			const bubbleId = optimisticQueueBubbleRef.current.get(queuedId);
+			optimisticQueueBubbleRef.current.delete(queuedId);
+			setPromptsInQueue((prev) => {
+				const next = prev.filter((item) => item.id !== queuedId);
+				if (next.length === prev.length) {
+					return prev;
+				}
+				promptsInQueueRef.current = next;
+				return next;
+			});
+			if (!retractBubble || !bubbleId) return;
+			outstandingOptimisticUserIdsRef.current.delete(bubbleId);
+			queuedOptimisticBubbleIdsRef.current.delete(bubbleId);
+			setMessages((prev) => prev.filter((message) => message.id !== bubbleId));
+		},
+		[setPromptsInQueue],
+	);
+
+	// Fallback for removing a queued prompt whose optimistic entry was already
+	// acknowledged: the banner then shows the runtime's id, so the local-id →
+	// bubble map no longer resolves. Retract the still-tracked bubble by content
+	// so a removed prompt never lingers in the transcript. Only bubbles that
+	// have not drained (still in the queued registry) are eligible.
+	const retractQueuedBubbleByContent = useCallback((content: string) => {
+		const target = comparableUserContent(content);
+		if (!target) return;
+		const match = messagesRef.current.find(
+			(message) =>
+				message.role === "user" &&
+				queuedOptimisticBubbleIdsRef.current.has(message.id) &&
+				comparableUserContent(message.content) === target,
+		);
+		if (!match) return;
+		queuedOptimisticBubbleIdsRef.current.delete(match.id);
+		outstandingOptimisticUserIdsRef.current.delete(match.id);
+		setMessages((prev) => prev.filter((message) => message.id !== match.id));
+	}, []);
 
 	const sessionDiffCwd = (config.cwd || config.workspaceRoot || "").trim();
 	const refreshSessionDiffSummary = useCallback(
@@ -1701,9 +1875,14 @@ export function useChatSession(environmentId: string) {
 				items?: PromptInQueue[];
 			};
 			if (record.sessionId !== activeSessionIdRef.current) return;
-			setPromptsInQueue(Array.isArray(record.items) ? record.items : []);
+			// A snapshot computed before a local enqueue must not erase that
+			// entry (and with it the only visible trace of a queued message), so
+			// merge instead of wholesale-replacing.
+			mergePromptsInQueueSnapshot(
+				Array.isArray(record.items) ? record.items : [],
+			);
 		});
-	}, [setPromptsInQueue, subscribeToEnvironment]);
+	}, [mergePromptsInQueueSnapshot, subscribeToEnvironment]);
 
 	// Replies from plugin slash commands run by the sidecar. They are not part
 	// of the persisted transcript, so surface them as a toast rather than a
@@ -1998,6 +2177,9 @@ export function useChatSession(environmentId: string) {
 						// bubble it already re-keyed rather than fall through to append.
 						const priorRekeyedId =
 							rekeyedOptimisticIdByMessageIdRef.current[userMessageId];
+						const isTrackedBubble = (id: string) =>
+							outstandingOptimisticUserIdsRef.current.has(id) ||
+							queuedOptimisticBubbleIdsRef.current.has(id);
 						for (let i = prev.length - 1; i >= 0; i--) {
 							const candidate = prev[i];
 							// Session start appends plugin warnings after the optimistic
@@ -2005,15 +2187,21 @@ export function useChatSession(environmentId: string) {
 							if (candidate.meta?.messageKind === "plugin_issue") {
 								continue;
 							}
+							// A queued bubble can sit under rows streamed after the
+							// send (tail of the previous turn, or a racing delta), so
+							// skip non-user rows instead of stopping the scan; the
+							// outstanding/queued registries are what bound mis-matches.
 							if (candidate.role !== "user") {
-								break;
+								continue;
 							}
 							if (
-								candidate.content === userLabel &&
-								(outstandingOptimisticUserIdsRef.current.has(candidate.id) ||
+								comparableUserContent(candidate.content) ===
+									comparableUserContent(userLabel) &&
+								(isTrackedBubble(candidate.id) ||
 									candidate.id === priorRekeyedId)
 							) {
 								outstandingOptimisticUserIdsRef.current.delete(candidate.id);
+								queuedOptimisticBubbleIdsRef.current.delete(candidate.id);
 								rekeyedOptimisticIdByMessageIdRef.current[userMessageId] =
 									candidate.id;
 								// Preserve optimistic tracking across re-keying so failed sends remain visible.
@@ -2915,6 +3103,12 @@ export function useChatSession(environmentId: string) {
 				? makeId("queued_prompt")
 				: null;
 			const optimisticUserMessageId = shouldQueue ? null : makeId("user");
+			// Queued sends render a transcript bubble from the moment they are
+			// submitted (matching the VS Code webview's optimistic row). Without
+			// it the message is invisible everywhere until the runtime drains the
+			// queue after the current turn ends, which reads as "my message
+			// disappeared".
+			const queuedUserMessageId = shouldQueue ? makeId("user") : null;
 			const plannedSessionId = activeSessionId ?? makeId("session");
 			const markCloudOptimisticFailed = () => {
 				if (!optimisticUserMessageId) return;
@@ -2934,6 +3128,27 @@ export function useChatSession(environmentId: string) {
 					setMessages((prev) =>
 						prev.filter((message) => message.id !== optimisticUserMessageId),
 					);
+				}
+				if (optimisticQueuedPromptId && queuedUserMessageId) {
+					outstandingOptimisticUserIdsRef.current.delete(queuedUserMessageId);
+					queuedOptimisticBubbleIdsRef.current.delete(queuedUserMessageId);
+					optimisticQueueBubbleRef.current.delete(optimisticQueuedPromptId);
+					setMessages((prev) =>
+						prev.filter((message) => message.id !== queuedUserMessageId),
+					);
+				}
+				if (optimisticQueuedPromptId) {
+					optimisticQueueEntriesRef.current.delete(optimisticQueuedPromptId);
+					setPromptsInQueue((prev) => {
+						const next = prev.filter(
+							(item) => item.id !== optimisticQueuedPromptId,
+						);
+						if (next.length === prev.length) {
+							return prev;
+						}
+						promptsInQueueRef.current = next;
+						return next;
+					});
 				}
 				return false;
 			};
@@ -2963,19 +3178,46 @@ export function useChatSession(environmentId: string) {
 				setActiveAssistantMessageId(null);
 				clearLiveToolRefs();
 				setStatus("starting");
-			} else if (optimisticQueuedPromptId) {
+			} else if (optimisticQueuedPromptId && queuedUserMessageId) {
 				// Invalidate any in-flight server queue double-check: its snapshot
 				// predates this prompt and must not wipe the optimistic queue
 				// entry or flip the session to completed.
 				turnEpochRef.current += 1;
-				setPromptsInQueue((prev) => [
-					...prev,
-					{
-						id: optimisticQueuedPromptId,
-						prompt: userLabel,
-						steer: false,
-					},
-				]);
+				outstandingOptimisticUserIdsRef.current.add(queuedUserMessageId);
+				queuedOptimisticBubbleIdsRef.current.add(queuedUserMessageId);
+				optimisticQueueEntriesRef.current.set(
+					optimisticQueuedPromptId,
+					userLabel,
+				);
+				optimisticQueueBubbleRef.current.set(
+					optimisticQueuedPromptId,
+					queuedUserMessageId,
+				);
+				if (parsed.executionTarget === "cloud") {
+					cloudOptimisticStatesRef.current.set(queuedUserMessageId, {
+						sessionId: plannedSessionId,
+						state: "pending",
+					});
+				}
+				setPromptsInQueue((prev) => {
+					const next = [
+						...prev,
+						{
+							id: optimisticQueuedPromptId,
+							prompt: userLabel,
+							steer: false,
+						},
+					];
+					promptsInQueueRef.current = next;
+					return next;
+				});
+				addMessage({
+					id: queuedUserMessageId,
+					sessionId: plannedSessionId,
+					role: "user",
+					content: userLabel,
+					createdAt: now,
+				});
 			}
 
 			const failureGenerationAtSubmission = failureTurnGenerationRef.current;
@@ -3098,17 +3340,21 @@ export function useChatSession(environmentId: string) {
 					);
 					if (cloudOptimistic) {
 						cloudOptimistic.sessionId = activeSessionId;
-						// Use the server-assigned ID so snapshot merging preserves
-						// the optimistic bubble, including a failed first send.
-						if (activeSessionId && activeSessionId !== plannedSessionId) {
-							const rekeyedSessionId = activeSessionId;
-							setMessages((prev) =>
-								updateMessageById(prev, optimisticUserMessageId, (message) => ({
-									...message,
-									sessionId: rekeyedSessionId,
-								})),
-							);
-						}
+					}
+					// Use the server-assigned ID so snapshot merging preserves the
+					// optimistic bubble, including a failed first send. Re-key for
+					// local sessions too, not just cloud: the sidecar can hand back a
+					// different id than the client-side plannedSessionId, and an
+					// un-re-keyed bubble keeps the temporary id, so the per-session
+					// live cache (keyed on the real id) drops it on switch-away.
+					if (activeSessionId && activeSessionId !== plannedSessionId) {
+						const rekeyedSessionId = activeSessionId;
+						setMessages((prev) =>
+							updateMessageById(prev, optimisticUserMessageId, (message) => ({
+								...message,
+								sessionId: rekeyedSessionId,
+							})),
+						);
 					}
 				}
 				const serializedAttachmentsResult = await serializedAttachmentsTask;
@@ -3197,11 +3443,6 @@ export function useChatSession(environmentId: string) {
 					// the sidecar without a turn: its reply arrives as a
 					// chat_command_output toast, so retract the optimistic
 					// bubble/queue entry and hand status back to the prior turn.
-					if (optimisticQueuedPromptId) {
-						setPromptsInQueue((prev) =>
-							prev.filter((item) => item.id !== optimisticQueuedPromptId),
-						);
-					}
 					withdrawPrompt();
 					if (
 						!shouldQueue &&
@@ -3622,6 +3863,7 @@ export function useChatSession(environmentId: string) {
 					// failed — so the prompt never entered the session.
 					if (!result.messages) {
 						promptTaken = withdrawPrompt();
+						dropOptimisticQueueEntry(optimisticQueuedPromptId, false);
 					}
 				} else if (result?.finishReason === "aborted") {
 					// Canonical history keeps a trailing error-role bubble until a
@@ -3652,12 +3894,11 @@ export function useChatSession(environmentId: string) {
 				void refreshSessionDiffSummary(activeSessionId);
 			} catch (err) {
 				if (settleAbortedSend()) return true;
-				if (optimisticQueuedPromptId) {
-					setPromptsInQueue((prev) =>
-						prev.filter((item) => item.id !== optimisticQueuedPromptId),
-					);
-				}
+				dropOptimisticQueueEntry(optimisticQueuedPromptId, false);
 				markCloudOptimisticFailed();
+				// A throwing send RPC means the runtime never confirmed the prompt:
+				// report it as not taken so the composer hands the text back.
+				promptTaken = withdrawPrompt();
 				if (!failureOwnerCurrent()) {
 					replySuperseded = true;
 				} else if (errorMessage(err).startsWith("Compaction is in progress")) {
@@ -3729,6 +3970,7 @@ export function useChatSession(environmentId: string) {
 			status,
 			postSession,
 			setPromptsInQueue,
+			dropOptimisticQueueEntry,
 		],
 	);
 
@@ -3956,6 +4198,21 @@ export function useChatSession(environmentId: string) {
 		cloudOptimisticStatesRef.current.clear();
 		cloudTranscriptKnownRef.current = {};
 		cloudTranscriptUserIdsRef.current = {};
+		queuedOptimisticBubbleIdsRef.current.clear();
+		optimisticQueueEntriesRef.current.clear();
+		optimisticQueueBubbleRef.current.clear();
+		// Drop the live caches for the session being torn down IN PLACE. These
+		// refs alias the App-owned store, so reassigning them to a fresh object
+		// would detach this pane from the shared cache and defeat switch-away
+		// recovery (and wipe other sessions). The torn-down session's preserved
+		// bubble is stale and must not resurface if it is reopened from history.
+		if (activeSessionId) {
+			delete liveMessagesBySessionRef.current[activeSessionId];
+			delete statusBySessionRef.current[activeSessionId];
+			delete outstandingOptimisticBySessionRef.current[activeSessionId];
+			delete queuedOptimisticBySessionRef.current[activeSessionId];
+			delete optimisticQueueBySessionRef.current[activeSessionId];
+		}
 		shownTurnFailureRef.current = null;
 		activeAssistantMessageIdRef.current = null;
 		setActiveAssistantMessageId(null);
@@ -3992,6 +4249,42 @@ export function useChatSession(environmentId: string) {
 				throw new Error(
 					`Session ${session.sessionId} belongs to environment ${session.environmentId}, not ${environmentId}.`,
 				);
+			}
+			// Snapshot the outgoing session's live UI state before we overwrite
+			// it. Without this, switching away from a session whose turn is
+			// still running drops the optimistic user bubble (the sidecar has
+			// not persisted it yet) and switching back cannot recover it — the
+			// user's own message vanishes until the turn completes.
+			const previousSessionId = activeSessionIdRef.current;
+			if (previousSessionId && previousSessionId !== session.sessionId) {
+				liveMessagesBySessionRef.current[previousSessionId] =
+					messagesRef.current.filter(
+						(message) =>
+							message.sessionId === previousSessionId ||
+							message.sessionId === undefined,
+					);
+				statusBySessionRef.current[previousSessionId] = statusRef.current;
+				if (outstandingOptimisticUserIdsRef.current.size > 0) {
+					outstandingOptimisticBySessionRef.current[previousSessionId] =
+						new Set(outstandingOptimisticUserIdsRef.current);
+				}
+				// A queued send's optimistic bubble/queue row belong to the session
+				// being left, not the one being opened: cache them so switching
+				// back (and the eventual drain event) can still reconcile them.
+				if (queuedOptimisticBubbleIdsRef.current.size > 0) {
+					queuedOptimisticBySessionRef.current[previousSessionId] = new Set(
+						queuedOptimisticBubbleIdsRef.current,
+					);
+				}
+				if (optimisticQueueEntriesRef.current.size > 0) {
+					optimisticQueueBySessionRef.current[previousSessionId] = Array.from(
+						optimisticQueueEntriesRef.current.entries(),
+					).map(([id, content]) => [
+						id,
+						content,
+						optimisticQueueBubbleRef.current.get(id) ?? "",
+					]);
+				}
 			}
 			const requestId = hydrationRequestIdRef.current + 1;
 			const hydrationStartedAt = Date.now();
@@ -4041,10 +4334,69 @@ export function useChatSession(environmentId: string) {
 				msgs: ChatMessage[],
 				sessionStatus: typeof session.status,
 			) => {
-				outstandingOptimisticUserIdsRef.current.clear();
+				// Restore the optimistic-bubble registry for this session so a
+				// late chat_queued_prompt_start can still re-key the bubble we
+				// preserved in the per-session cache instead of appending a
+				// duplicate. Sessions with no cache fall back to a clean slate.
+				const cachedOutstanding =
+					outstandingOptimisticBySessionRef.current[session.sessionId];
+				if (cachedOutstanding) {
+					outstandingOptimisticUserIdsRef.current = cachedOutstanding;
+				} else {
+					outstandingOptimisticUserIdsRef.current.clear();
+				}
+				const cachedQueuedBubbles =
+					queuedOptimisticBySessionRef.current[session.sessionId];
+				if (cachedQueuedBubbles) {
+					queuedOptimisticBubbleIdsRef.current = cachedQueuedBubbles;
+				} else {
+					queuedOptimisticBubbleIdsRef.current.clear();
+				}
+				const cachedQueueEntries =
+					optimisticQueueBySessionRef.current[session.sessionId];
+				optimisticQueueEntriesRef.current = new Map();
+				optimisticQueueBubbleRef.current = new Map();
+				if (cachedQueueEntries) {
+					for (const [id, content, bubbleId] of cachedQueueEntries) {
+						optimisticQueueEntriesRef.current.set(id, content);
+						if (bubbleId) {
+							optimisticQueueBubbleRef.current.set(id, bubbleId);
+						}
+					}
+					// Re-surface the unacknowledged queue rows the snapshot
+					// cleared, so the composer still shows what is pending for
+					// this session; merge (not replace) keeps server items too.
+					const restored = cachedQueueEntries
+						.filter(([, , bubbleId]) => bubbleId !== "")
+						.map(([id, content]) => ({
+							id,
+							prompt: content,
+							steer: false,
+						}));
+					if (restored.length > 0) {
+						setPromptsInQueue((prev) => {
+							const next = [
+								...prev,
+								...restored.filter(
+									(item) =>
+										!prev.some(
+											(existing) =>
+												formatDisplayUserInput(existing.prompt.trim()) ===
+												formatDisplayUserInput(item.prompt.trim()),
+										),
+								),
+							];
+							promptsInQueueRef.current = next;
+							return next;
+						});
+					}
+				}
 				rekeyedOptimisticIdByMessageIdRef.current = {};
 				lastCoreErrorBySessionRef.current = {};
 				shownTurnFailureRef.current = null;
+				const cachedLive =
+					liveMessagesBySessionRef.current[session.sessionId] ?? [];
+				const cachedStatus = statusBySessionRef.current[session.sessionId];
 				if (session.origin === "cloud") {
 					if (cloudSnapshotHydrationIdRef.current !== requestId) {
 						applyCloudSnapshotMessages({
@@ -4055,11 +4407,20 @@ export function useChatSession(environmentId: string) {
 						});
 					}
 				} else {
+					// When we have a per-session cache, prefer it over the
+					// in-flight `messagesRef.current` (which now belongs to the
+					// session we just left). Pass `hydrationStartedAt: 0` so the
+					// `createdAt >= hydrationStartedAt` filter keeps every cached
+					// live row — they were all produced before we switched away
+					// and would otherwise be dropped.
+					const mergeSource =
+						cachedLive.length > 0 ? cachedLive : messagesRef.current;
+					const mergeCutoff = cachedLive.length > 0 ? 0 : hydrationStartedAt;
 					const mergedMessages = mergeHydratedMessagesWithLive({
 						hydrated: msgs,
-						current: messagesRef.current,
+						current: mergeSource,
 						sessionId: session.sessionId,
-						hydrationStartedAt,
+						hydrationStartedAt: mergeCutoff,
 					});
 					// Hub attachment starts forwarding future events but does not replay the
 					// tool.started event for a command already in flight. Rebuild its routing
@@ -4071,12 +4432,24 @@ export function useChatSession(environmentId: string) {
 				}
 				setRawTranscript("");
 				resetCounters();
-				setStatus(
+				const inferredStatus =
 					session.origin === "cloud"
 						? (mapCloudRuntimeStatus(sessionStatus) ??
-								inferHydratedChatStatus(sessionStatus, msgs))
-						: inferHydratedChatStatus(sessionStatus, msgs),
-				);
+							inferHydratedChatStatus(sessionStatus, msgs))
+						: inferHydratedChatStatus(sessionStatus, msgs);
+				// If the user switched away while this session's turn was still
+				// running, keep showing the busy status until the attach RPC
+				// confirms otherwise. `session.status` comes from the sidebar
+				// snapshot and is frequently stale; dropping back to
+				// "completed" here makes the composer flip to "send" and hides
+				// the abort button even though the sidecar is mid-turn.
+				const preservedStatus =
+					cachedStatus !== undefined &&
+					BUSY_STATUSES.has(cachedStatus) &&
+					!BUSY_STATUSES.has(inferredStatus)
+						? cachedStatus
+						: inferredStatus;
+				setStatus(preservedStatus);
 				void refreshSessionDiffSummary(session.sessionId);
 			};
 
@@ -4197,18 +4570,32 @@ export function useChatSession(environmentId: string) {
 				}
 
 				if (historyMessages.length > 0) {
-					setStatus(
+					const attachedInferredStatus =
 						session.origin === "cloud"
 							? (mapCloudRuntimeStatus(attached?.status || session.status) ??
-									inferHydratedChatStatus(
-										(attached?.status ||
-											session.status) as SessionHistoryStatus,
-										historyMessages,
-									))
-							: inferHydratedChatStatus(
+								inferHydratedChatStatus(
 									(attached?.status || session.status) as SessionHistoryStatus,
 									historyMessages,
-								),
+								))
+							: mapSessionRecordStatus(
+									(attached?.status || session.status) as SessionHistoryStatus,
+								);
+					// `attached.status` is read fresh from the executing host, so when
+					// present it is authoritative and the transcript heuristic must not
+					// second-guess it (mapSessionRecordStatus above already keeps a
+					// mid-turn "running"). Only when attach reported nothing do we lean
+					// on the sidebar snapshot, and then keep a busy status cached before
+					// switching away so a stale terminal snapshot cannot hide the abort
+					// button mid-turn.
+					const cachedBusyStatus =
+						statusBySessionRef.current[session.sessionId];
+					setStatus(
+						!attached?.status &&
+							cachedBusyStatus !== undefined &&
+							BUSY_STATUSES.has(cachedBusyStatus) &&
+							!BUSY_STATUSES.has(attachedInferredStatus)
+							? cachedBusyStatus
+							: attachedInferredStatus,
 					);
 					return;
 				}
@@ -4381,6 +4768,18 @@ export function useChatSession(environmentId: string) {
 			if (isCloudSessionExpired || !activeSessionId || !promptId.trim()) {
 				return undefined;
 			}
+			// An unacknowledged optimistic entry has no server-side counterpart
+			// yet: retract its bubble and queue row locally, otherwise the
+			// snapshot merge would keep resurrecting a prompt the user just
+			// deleted. When the entry was already acknowledged the banner carries
+			// the runtime id, so also retract the matching bubble by content.
+			const removed = promptsInQueueRef.current.find(
+				(item) => item.id === promptId,
+			);
+			dropOptimisticQueueEntry(promptId, true);
+			if (removed) {
+				retractQueuedBubbleByContent(removed.prompt);
+			}
 			const payload = await postSession({
 				action: "remove_pending_prompt",
 				sessionId: activeSessionId,
@@ -4391,7 +4790,13 @@ export function useChatSession(environmentId: string) {
 			);
 			return payload.prompt;
 		},
-		[isCloudSessionExpired, postSession, setPromptsInQueue],
+		[
+			dropOptimisticQueueEntry,
+			isCloudSessionExpired,
+			postSession,
+			retractQueuedBubbleByContent,
+			setPromptsInQueue,
+		],
 	);
 
 	const summary = useMemo(

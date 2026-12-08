@@ -115,6 +115,21 @@ describe("readSessionConnectionUpdate", () => {
 		expect(Object.hasOwn(updates, "thinkingBudgetTokens")).toBe(true);
 		expect(updates.thinkingBudgetTokens).toBeUndefined();
 	});
+
+	it("passes a context window budget through and keeps an explicit reset", () => {
+		expect(readSessionConnectionUpdate({ contextWindow: 200000 })).toEqual({
+			contextWindow: 200000,
+		});
+		expect(readSessionConnectionUpdate({ contextWindow: null })).toEqual({
+			contextWindow: null,
+		});
+		expect(
+			Object.hasOwn(
+				readSessionConnectionUpdate({ contextWindow: 0 }),
+				"contextWindow",
+			),
+		).toBe(false);
+	});
 });
 
 describe("resolveSessionAutoApproveTools", () => {

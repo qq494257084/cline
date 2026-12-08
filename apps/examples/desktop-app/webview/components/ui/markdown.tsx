@@ -50,6 +50,11 @@ export function createDesktopMarkdownPlugins(loader?: MermaidModuleLoader) {
 
 const streamdownPlugins = createDesktopMarkdownPlugins();
 
+const markdownControls = {
+	...agentMarkdownControls,
+	table: { copy: false, download: false, fullscreen: true },
+};
+
 export function MarkdownLinkSafetyModal({
 	isOpen,
 	onClose,
@@ -329,6 +334,23 @@ const markdownComponents = {
  */
 const DIAGRAM_LINK_MAX_DRAG_PX = 5;
 
+const TABLE_GRIP_PX = 16;
+
+function releaseTableHeightCap(event: PointerEvent<HTMLDivElement>) {
+	const target = event.target;
+	if (!(target instanceof Element)) return;
+	const scroller = target.closest('[data-streamdown="table-wrapper"] > div');
+	if (!scroller?.style.maxHeight) return;
+	const box = scroller.getBoundingClientRect();
+	if (
+		event.clientX < box.right - TABLE_GRIP_PX ||
+		event.clientY < box.bottom - TABLE_GRIP_PX
+	)
+		return;
+	scroller.style.height = `${scroller.clientHeight}px`;
+	scroller.style.maxHeight = "none";
+}
+
 function diagramLinkUrl(target: EventTarget | null): string | null {
 	if (!(target instanceof Element)) return null;
 	return (
@@ -420,13 +442,16 @@ export const MemoizedMarkdown = memo(
 			<div
 				className="contents"
 				onClickCapture={captureDiagramLink}
-				onPointerDownCapture={recordDiagramLinkPress}
+				onPointerDownCapture={(event) => {
+					recordDiagramLinkPress(event);
+					releaseTableHeightCap(event);
+				}}
 			>
 				<Streamdown
 					allowedTags={remarkPlugins ? chipTokenAllowedTags : undefined}
 					className={cn("cline-markdown", classNames)}
 					components={remarkPlugins ? chipTokenComponents : markdownComponents}
-					controls={agentMarkdownControls}
+					controls={markdownControls}
 					dir="auto"
 					isAnimating={streaming}
 					lineNumbers={false}

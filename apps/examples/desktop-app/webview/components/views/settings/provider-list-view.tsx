@@ -590,7 +590,10 @@ export function ProviderDetailContent({
 	onBack: () => void;
 	onUpdate: (updates: ProviderSettingsUpdate) => void;
 	onLoadModels?: () => void;
-	onUpdateModels?: (models: string[]) => void;
+	onUpdateModels?: (
+		models: string[],
+		addedModel?: { id: string; contextWindow?: number },
+	) => void;
 	modelsLoading?: boolean;
 	modelsError?: string | null;
 	onOAuthLogin?: () => void;
@@ -616,6 +619,7 @@ export function ProviderDetailContent({
 	const [addModelState, setAddModelState] = useState<{
 		providerId: string;
 		value: string;
+		contextWindow: string;
 	} | null>(null);
 	const [favoriteModels, setFavoriteModels] = useState(readFavoriteModels);
 	const copiedModelTimeoutRef = useRef<number | undefined>(undefined);
@@ -674,6 +678,9 @@ export function ProviderDetailContent({
 			: null;
 	const isAddingModel = addModelState?.providerId === provider.id;
 	const newModelId = isAddingModel ? addModelState.value : "";
+	const newModelContextWindow = isAddingModel
+		? addModelState.contextWindow
+		: "";
 	const modelSearchQuery = modelSearch.trim().toLowerCase();
 	const matchingModelList = modelSearchQuery
 		? modelList.filter(
@@ -790,7 +797,18 @@ export function ProviderDetailContent({
 		if (!modelId || baseIds.includes(modelId)) {
 			return;
 		}
-		onUpdateModels?.([...baseIds, modelId]);
+		const parsedContextWindow = Number.parseInt(
+			newModelContextWindow.trim(),
+			10,
+		);
+		const contextWindow =
+			Number.isFinite(parsedContextWindow) && parsedContextWindow > 0
+				? parsedContextWindow
+				: undefined;
+		onUpdateModels?.([...baseIds, modelId], {
+			id: modelId,
+			...(contextWindow !== undefined ? { contextWindow } : {}),
+		});
 		setAddModelState(null);
 	};
 
@@ -1040,7 +1058,11 @@ export function ProviderDetailContent({
 							className="size-4 rounded-none p-0 text-muted-foreground transition-colors hover:bg-transparent hover:text-foreground"
 							disabled={modelsLoading}
 							onClick={() =>
-								setAddModelState({ providerId: provider.id, value: "" })
+								setAddModelState({
+									providerId: provider.id,
+									value: "",
+									contextWindow: "",
+								})
 							}
 							variant="ghost"
 						>
@@ -1049,34 +1071,66 @@ export function ProviderDetailContent({
 					) : null}
 				</div>
 				{isAddingModel ? (
-					<div className="flex shrink-0 items-center gap-2 border-t px-4 py-3">
-						<Input
-							aria-label="New model ID"
-							autoFocus
-							className="h-9 flex-1 font-mono"
-							onChange={(event) =>
-								setAddModelState({
-									providerId: provider.id,
-									value: event.target.value,
-								})
-							}
-							onKeyDown={(event) => {
-								if (event.key === "Enter") addModel();
-								if (event.key === "Escape") setAddModelState(null);
-							}}
-							placeholder="Model ID"
-							value={newModelId}
-						/>
-						<Button disabled={!newModelId.trim()} onClick={addModel} size="sm">
-							Add
-						</Button>
-						<Button
-							onClick={() => setAddModelState(null)}
-							size="sm"
-							variant="ghost"
-						>
-							Cancel
-						</Button>
+					<div className="flex shrink-0 flex-col gap-2 border-t px-4 py-3">
+						<div className="flex items-center gap-2">
+							<Input
+								aria-label="New model ID"
+								autoFocus
+								className="h-9 flex-1 font-mono"
+								onChange={(event) =>
+									setAddModelState({
+										providerId: provider.id,
+										value: event.target.value,
+										contextWindow: addModelState?.contextWindow ?? "",
+									})
+								}
+								onKeyDown={(event) => {
+									if (event.key === "Enter") addModel();
+									if (event.key === "Escape") setAddModelState(null);
+								}}
+								placeholder="Model ID"
+								value={newModelId}
+							/>
+							<Input
+								aria-label="Context window (tokens, optional)"
+								className="h-9 w-40 font-mono"
+								inputMode="numeric"
+								onChange={(event) =>
+									setAddModelState({
+										providerId: provider.id,
+										value: newModelId,
+										contextWindow: event.target.value,
+									})
+								}
+								onKeyDown={(event) => {
+									if (event.key === "Enter") addModel();
+									if (event.key === "Escape") setAddModelState(null);
+								}}
+								placeholder="Context (tokens)"
+								title="Optional context window size in tokens (e.g. 1000000)"
+								type="number"
+								min={0}
+								value={newModelContextWindow}
+							/>
+							<Button
+								disabled={!newModelId.trim()}
+								onClick={addModel}
+								size="sm"
+							>
+								Add
+							</Button>
+							<Button
+								onClick={() => setAddModelState(null)}
+								size="sm"
+								variant="ghost"
+							>
+								Cancel
+							</Button>
+						</div>
+						<p className="text-xs text-muted-foreground">
+							Context window is optional; set it so the context indicator and
+							compaction budget work for models the catalog doesn't describe.
+						</p>
 					</div>
 				) : null}
 
