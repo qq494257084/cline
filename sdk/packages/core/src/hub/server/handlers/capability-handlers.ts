@@ -106,6 +106,7 @@ export async function requestCapability(
 			sessionId,
 			targetClientId,
 			capabilityName,
+			payload,
 			onProgress,
 			undeliveredEvent: connected ? undefined : event,
 			resolve: (result) => {
@@ -224,6 +225,9 @@ export function cancelPendingCapabilityRequests(
 			sessionId: pending.sessionId,
 			capabilityName: pending.capabilityName,
 			targetClientId: pending.targetClientId,
+			payloadBytes: pending.payload
+				? Buffer.byteLength(JSON.stringify(pending.payload))
+				: undefined,
 			reason,
 		});
 		pending.resolve({ ok: false, error: reason });

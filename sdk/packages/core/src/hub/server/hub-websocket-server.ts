@@ -32,7 +32,7 @@ import {
 	isHubLockHeldError,
 	resolveHubInstanceLockPath,
 } from "../discovery/instance-lock";
-import { decodeHubFrameToString } from "../frame-codec";
+import { HubFrameReassembler } from "../frame-codec";
 import { BrowserWebSocketHubAdapter } from "./browser-websocket";
 import { logHubMessage } from "./hub-server-logging";
 import type {
@@ -96,6 +96,9 @@ function decodeSocketData(data: unknown): string {
 }
 
 function wrapWsSocket(socket: NodeWebSocketLike) {
+	// One reassembler per connection: fragmented frames arrive in order on a
+	// single socket, so per-stream buffers stay isolated across clients.
+	const reassembler = new HubFrameReassembler();
 	return {
 		send(data: string): void {
 			socket.send(data);
@@ -105,12 +108,29 @@ function wrapWsSocket(socket: NodeWebSocketLike) {
 			listener: (...args: never[]) => void,
 		): void {
 			if (type === "message") {
-				// Gzip-compressed binary frames from capable clients are
-				// decompressed here (see frame-codec); plain string frames pass
-				// through unchanged so old clients keep working.
+				// Inbound frames are decoded here: plain string frames pass through,
+				// gzip-compressed frames are decompressed, and oversized frames that a
+				// client split into sub-limit fragments are reassembled before the
+				// listener sees them (see frame-codec). No single WebSocket message ever
+				// needs to exceed Bun's ~16 MiB limit, so no payload can drop the socket.
 				socket.on("message", (data: unknown) => {
+					const decoded = reassembler.push(data);
+					if (decoded === undefined) {
+						// A partial fragment; wait for the remaining parts.
+						return;
+					}
+					// Logging the large frames we reassemble pins which command/client
+					// trends toward the ceiling; the head of a command frame carries its
+					// kind, command, clientId and sessionId.
+					const bytes = Buffer.byteLength(decoded, "utf8");
+					if (bytes >= LARGE_INBOUND_FRAME_LOG_BYTES) {
+						logHubMessage("warn", "frame.large", {
+							bytes,
+							head: decoded.slice(0, 200),
+						});
+					}
 					(listener as (event: { data: string }) => void)({
-						data: decodeHubFrameToString(data),
+						data: decoded,
 					});
 				});
 				return;
@@ -251,6 +271,8 @@ interface SharedHubServerEntry {
 const SHARED_SERVERS = new Map<string, SharedHubServerEntry>();
 const HUB_AUTH_PROTOCOL_PREFIX = "cline-hub-auth.";
 const HUB_SOCKET_HEARTBEAT_INTERVAL_MS = 30_000;
+/** Inbound frames at or above this decoded size are logged for diagnosis. */
+const LARGE_INBOUND_FRAME_LOG_BYTES = 1024 * 1024;
 const HUB_STARTUP_ROLLBACK_TIMEOUT_MS = 2_000;
 /** How long ensure waits for a retiring predecessor's endpoint and lock. */
 const ENSURE_RETIRE_WAIT_MS = 3_000;

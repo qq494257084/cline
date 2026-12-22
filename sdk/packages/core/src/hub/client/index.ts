@@ -41,7 +41,7 @@ import {
 } from "../discovery/workspace";
 import {
 	decodeHubTransportFrame,
-	encodeHubTransportFrame,
+	encodeHubTransportFrameChunks,
 } from "../frame-codec";
 
 type PendingReply = {
@@ -121,6 +121,17 @@ function decodeCloseReason(reason: unknown): string {
 function createHubCloseError(event: unknown): HubTransportError {
 	const closeEvent = event as { code?: number; reason?: unknown };
 	const reasonText = decodeCloseReason(closeEvent.reason);
+	// Bun's server closes an oversized inbound frame with reason "Received too
+	// big message"; the client only sees code=1006. That payload will never fit,
+	// so classify it as non-retryable instead of looping reconnects that resend
+	// the same oversized frame.
+	if (/too big|too large|payload.*large|exceeds?.*(size|limit)/i.test(reasonText)) {
+		return new HubTransportError(
+			"hub_frame_too_large",
+			`Hub rejected an outbound frame as too large (code=${closeEvent.code ?? 0}, reason=${reasonText}). The payload exceeds the hub's ~16 MiB per-message transport limit and cannot be sent as-is; start a new session or reduce the oversized tool output/context, then retry.`,
+			{ closeCode: closeEvent.code, closeReason: reasonText || undefined },
+		);
+	}
 	return new HubTransportError(
 		"hub_connection_closed",
 		closeEvent.code || reasonText
@@ -233,13 +244,18 @@ export type HubTransportErrorCode =
 	| "hub_connect_timeout"
 	| "hub_connect_failed"
 	| "hub_connection_closed"
-	| "hub_connection_not_open";
+	| "hub_connection_not_open"
+	| "hub_frame_too_large";
 
 export class HubTransportError extends Error {
 	constructor(
 		readonly code: HubTransportErrorCode,
 		message: string,
-		readonly details?: { closeCode?: number; closeReason?: string },
+		readonly details?: {
+			closeCode?: number;
+			closeReason?: string;
+			byteLength?: number;
+		},
 	) {
 		super(message);
 		this.name = "HubTransportError";
@@ -249,7 +265,12 @@ export class HubTransportError extends Error {
 export function isHubReconnectableTransportError(
 	error: unknown,
 ): error is HubTransportError {
-	return error instanceof HubTransportError;
+	// An oversized frame is deterministic: reconnecting and resending it just
+	// trips the same ~16 MiB limit again, so it must not drive transport
+	// recovery or the reconnect loop.
+	return (
+		error instanceof HubTransportError && error.code !== "hub_frame_too_large"
+	);
 }
 
 export class HubCommandError extends Error {
@@ -970,9 +991,13 @@ export class NodeHubClient {
 			}
 			throw this.lastCloseError;
 		}
-		// Gzip-compressed binary frames keep oversized commands under the
-		// WebSocket message limit (see frame-codec).
-		this.socket.send(encodeHubTransportFrame(frame));
+		// Gzip-compressed frames keep typical commands small; frames that still
+		// exceed Bun's ~16 MiB per-message limit after compression are split into
+		// ordered sub-limit fragments the hub reassembles (see frame-codec). No
+		// payload size can drop the connection this way.
+		for (const chunk of encodeHubTransportFrameChunks(frame)) {
+			this.socket.send(chunk);
+		}
 	}
 
 	private sendSubscriptionFrame(

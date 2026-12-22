@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import corePackage from "../../../package.json";
 import {
@@ -5,6 +6,7 @@ import {
 	isHubReconnectableTransportError,
 	NodeHubClient,
 } from "../client";
+import { HubFrameReassembler } from "../frame-codec";
 import { createHubMcpApi } from "./mcp";
 
 type SocketListener = (...args: unknown[]) => void;
@@ -22,6 +24,8 @@ class MockWebSocket {
 
 	readyState = MockWebSocket.CONNECTING;
 	readonly sentFrames: unknown[] = [];
+	readonly sentMessages: (string | Uint8Array)[] = [];
+	private readonly reassembler = new HubFrameReassembler();
 	private readonly listeners = new Map<string, SocketListener[]>();
 
 	constructor(public readonly url: string) {
@@ -43,8 +47,15 @@ class MockWebSocket {
 		MockWebSocket.failNextOpen = false;
 	}
 
-	send(data: string): void {
-		const frame = JSON.parse(data) as {
+	send(data: string | Uint8Array): void {
+		this.sentMessages.push(data);
+		// Mirror the real hub: oversized frames arrive as ordered binary
+		// fragments that must be reassembled before they can be parsed.
+		const json = this.reassembler.push(data);
+		if (json === undefined) {
+			return;
+		}
+		const frame = JSON.parse(json) as {
 			kind?: string;
 			envelope?: { requestId?: string; command?: string };
 		};
@@ -157,6 +168,67 @@ class FakeWebSocket {
 }
 
 describe("NodeHubClient", () => {
+	describe("oversized frame handling", () => {
+		afterEach(() => {
+			MockWebSocket.reset();
+			vi.unstubAllGlobals();
+		});
+
+		it("classifies a 'too big' close as non-reconnectable", async () => {
+			vi.stubGlobal("WebSocket", MockWebSocket);
+			const client = new NodeHubClient({ url: "ws://127.0.0.1:25463/hub" });
+			try {
+				await client.connect();
+				client.subscribe(() => {});
+				MockWebSocket.instances[0].emit("close", {
+					code: 1006,
+					reason: "Received too big message",
+				});
+				const error = client.getConnectionError();
+				expect(error).toMatchObject({ code: "hub_frame_too_large" });
+				expect(isHubReconnectableTransportError(error)).toBe(false);
+			} finally {
+				client.close();
+			}
+		});
+
+		it("splits an oversized outbound frame into sub-limit fragments and still delivers it", async () => {
+			vi.stubGlobal("WebSocket", MockWebSocket);
+			const client = new NodeHubClient({ url: "ws://127.0.0.1:25463/hub" });
+			try {
+				await client.connect();
+				// base64 of random bytes is incompressible: gzip cannot shrink it, so
+				// the client must split it into multiple sub-limit fragments rather
+				// than drop the connection (which would kill the whole session).
+				const pad = randomBytes(6 * 1024 * 1024).toString("base64");
+				await expect(
+					client.command("run.start", { pad }, "session-1"),
+				).resolves.toMatchObject({ ok: true });
+				const socket = MockWebSocket.instances[0];
+				const fragments = socket.sentMessages.filter(
+					(message): message is Uint8Array =>
+						message instanceof Uint8Array && message[0] === 0x02,
+				);
+				expect(fragments.length).toBeGreaterThan(1);
+				for (const fragment of fragments) {
+					expect(fragment.byteLength).toBeLessThan(16 * 1024 * 1024);
+				}
+				// The (mock) hub reassembled exactly one complete run.start frame, and
+				// no reconnect loop spun up a second socket.
+				expect(
+					socket.sentFrames.filter(
+						(frame) =>
+							(frame as { envelope?: { command?: string } }).envelope
+								?.command === "run.start",
+					),
+				).toHaveLength(1);
+				expect(MockWebSocket.instances).toHaveLength(1);
+			} finally {
+				await client.dispose();
+			}
+		}, 30_000);
+	});
+
 	describe("subscription re-registration", () => {
 		afterEach(() => {
 			MockWebSocket.reset();

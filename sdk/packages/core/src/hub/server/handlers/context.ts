@@ -44,6 +44,7 @@ export type PendingCapabilityRequest = {
 	sessionId: string;
 	targetClientId: string;
 	capabilityName: string;
+	payload?: Record<string, unknown>;
 	onProgress?: (payload: Record<string, unknown>) => void;
 	/**
 	 * Set while the owner is disconnected and the request has not reached it

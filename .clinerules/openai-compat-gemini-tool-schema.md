@@ -40,7 +40,7 @@
 
 排查陷阱：①改完代码必跑 `bun run build:sdk` 再跑 CLI/SDK 测试（AGENTS.md 要求，不重建 dist 无效）；②测试 mock 无 status 错误流时，若测的是"失败如何呈现"而非重试，给 mock finish event 显式加 `errorRetryable: false`（契约优先级：边界 flag 兑底于消息文本分类）；③Windows 下 core 包 bash/symlink 类测试失败是环境性的，与 llms 改动无关。
 
-## 附带问题：`Hub connection closed (code=1006)` （2026-10-08 已根治：WS 16MiB 帧上限 + gzip 传输）
+## 附带问题：`Hub connection closed (code=1006)` （2026-12-22 真正根治：帧分片传输，压缩只是第一层）
 
 症状：发消息即报 `The run failed: Hub connection closed (code=1006, reason=Connection ended)`，重启桌面版无效，旧会话无法继续、新会话正常。
 
@@ -48,7 +48,11 @@
 
 定位实验（复现链）：①探针静置 100s 心跳不断（排除 heartbeat）②小 command 正常 ③**command 带梯度 pad：8MB OK、16MB 断（1006）**④交叉实验：node client→bun server 也 16MB 断（=服务端接收限制）；bun client 收 32MB OK（=反向无限）。
 
-修复（已应用）：`sdk/packages/core/src/hub/frame-codec.ts`——帧 > 4MiB 时 gzip 压缩为前缀 0x01 的二进制帧（对话 JSON 压缩约 10x）。client `sendFrame` 压缩发送（NodeHubClient），server `wrapWsSocket` 接收解压（兼容旧客户端的字符串帧，双向互通）。只做 client→server 方向（实测反向无限制）。测试：frame-codec.test.ts（9 例）+ hub client/server 39 例无回归 + **端到端：bun 起 hub + 发 20MB command 正常送达返回业务错误连接健康**。
+修复第一层（2026-10-08，不够）：`sdk/packages/core/src/hub/frame-codec.ts`——帧 > 4MiB 时 gzip 压缩为前缀 0x01 的二进制帧（对话 JSON 压缩约 10x）。client `sendFrame` 压缩发送（NodeHubClient），server `wrapWsSocket` 接收解压。**局限**：压缩只对可压缩数据有效；base64/二进制/超大 payload 压缩后仍可能 > 16MiB，Bun 照样在 message 事件前掐断连接。实测复发 53 次（10-08 后仍出现，最近 12-22），证明 gzip 不是根治。
+
+修复第二层（2026-12-22，根治）：**帧分片传输**，任意大小都不再撑爆单条 WS 消息。`frame-codec.ts` 新增前缀 0x02 的分片帧（header: prefix(1)|streamId(4)|index(4)|total(4)|chunk），`encodeHubTransportFrameChunks(frame)` 把编码后 > 4MiB 的帧切成有序 sub-limit 分片（每片 ≪16MiB），`HubFrameReassembler` 按 streamId 缓冲、收齐后重组再解码（字符串/单压缩帧原样透传，兼容旧客户端）。client `sendFrame` 改为逐片发送；server `wrapWsSocket` 每连接一个 reassembler，收齐完整帧才交给 listener（部分分片返回 undefined 不投递）。仍只做 client→server 方向（实测反向无限制，回放已分页）。测试：frame-codec.test.ts（16 例，含分片/重组/透传往返）+ client/index.test.ts（MockWebSocket 内置 reassembler，验证 6MB 不可压缩 pad 被切成多片、hub 重组后恰好一个完整 run.start、无重连）。**注意：桌面版跑预编译 `code-sidecar.exe`，源码改动须重建替换 sidecar 并重启 hub daemon 才生效**（见 desktop-sidecar-build.md）。
+
+旧的“快速失败”兜底仍在：`createHubCloseError` 把 reason 含 `too big/too large/exceeds limit` 的关闭归类为不可重连错误码 `hub_frame_too_large`（`isHubReconnectableTransportError` 排除它），用于对端是旧 hub 时打断无限重连；本端已分片后正常不会再触发。
 
 诊断日志：`~/.cline/data/logs/code.log`（sidecar）、`~/.cline/cline-core-service.log`（CLI hub daemon，另一个 node 进程）、hub discovery：`~/.cline/data/locks/hub/production.json`（url/authToken/pid——探针直连 hub 用）。
 

@@ -1,15 +1,26 @@
-# Cline 桌面版 sidecar exe 构建与替换（Windows）
+# Cline 桌面版运行时构建与替换（Windows）
 
-改了 SDK 源码（`sdk/packages/*`）或 sidecar 代码（`apps/examples/desktop-app/sidecar`）后，让本机官方安装的 Cline 桌面版用上新代码的完整流程。
+改了 SDK 源码（`sdk/packages/*`）或 sidecar 代码（`apps/examples/desktop-app/sidecar`）后，让本机安装的 Cline 桌面版用上新代码的完整流程。
 
-## 核心认知（先懂这个再动手）
+## 架构现状（2026-12-08 实测校正，旧版本文档全错）
 
-桌面版结构 = **Tauri 壳（`cline-app.exe`，不用动）+ `code-sidecar.exe`（Bun 编译的后端）**。
+桌面运行时是**三个产物**，不是一个 exe（`src-tauri/tauri.conf.json`：`externalBin: ["bin/cline-cli"]`、`resources: ["bin/desktop-backend/**/*", "bin/remote-helpers/*"]`）：
 
-所有 provider / 工具 schema / Agent 逻辑都在 sidecar 里，所以：
+| 产物 | 内容 | 怎么产出 |
+|---|---|---|
+| `src-tauri/bin/cline-cli-<triple>.exe` | **Cline CLI + hub daemon + hub server**（capability/hook 调度、1006 那套都在这里面） | `compileCliBinary`（`build:runtime` 内） |
+| `src-tauri/bin/desktop-backend/index.js` | sidecar 后端，**纯 JS bundle，不编译**（+ 同目录 `plugin-runtime/`） | `bun build ./sidecar/index.ts --target bun --minify` |
+| `src-tauri/bin/remote-helpers/cline-<linux-triple>` | SSH 远端 helper | `buildRemoteClis()` |
 
-- **不需要** Rust / Tauri 工具链，不需要重打完整安装包
-- 只需重建 `code-sidecar.exe` 并替换安装目录里的同名文件即可生效
+Tauri 壳是 `cline-app.exe`。**hub daemon 由 sidecar 通过 `ensureHubWithDesktopCli()` 拉起 `cline-cli` 二进制**（日志文案 "Hub ready via Cline CLI"），不再是 code-sidecar.exe 自己 re-exec。
+
+## 已废弃的旧流程（不要再照抄）
+
+旧文档给的 `bun build ./sidecar/index.ts --compile ... --outfile code-sidecar-*.exe` 现在**产出的是废产物**：2026-12-08 实测这样编出的 exe 里 hub server 代码根本不存在（搜 `capability.request.published` = 0，而正常安装的 exe 是 2），因为 sidecar 已不再静态引用 hub server。拿它替换 `code-sidecar.exe` 会把应用编废。
+
+旧脚本 `scripts/build-sidecar-bin.ts` 也已删除，替代品是 `scripts/build-desktop-runtime.ts`（`bun run build:runtime`）。
+
+**布局不匹配警告**：`D:\program\Cline` 若仍是旧布局（只有 `cline-app.exe` + `code-sidecar.exe`，没有 `cline-cli.exe`），那是老架构的安装。新产物**不能**靠换单个 exe 生效，得走下面的完整打包重装。
 
 ## 前置环境（一次性）
 
@@ -25,70 +36,60 @@ Node ≥22 已有即可（bun 是构建器，运行时无要求）。
 ## 完整构建流程
 
 ```cmd
-cd /d E:\project\cline
-
-:: 1. 安装依赖（bun workspace 隔离模式，各包有独立 node_modules）
-bun install
-
-:: 2. 编译 SDK packages（sidecar 通过 dist 解析 @cline/* workspace 依赖，跳过必失败）
-bun run build:sdk
-
-:: 3. 构建 sidecar exe（约 10 秒，产物 112MB）
 cd /d E:\project\cline\apps\examples\desktop-app
-bun build ./sidecar/index.ts --compile --target=bun-windows-x64 --no-compile-autoload-dotenv --no-compile-autoload-bunfig --compile-exec-argv=--use-system-ca --outfile ./src-tauri/bin/code-sidecar-x86_64-pc-windows-msvc.exe
+
+:: 一条命令搞定：build:sdk + plugin-runtime 拷贝 + backend JS bundle + 本机 CLI exe + Linux remote helpers
+bun run build:runtime
 ```
 
-### 为什么不跑官方脚本 `bun run build:sidecar:bin`
+2026-12-08 本机实测：`bun run build:runtime` **exit 0**，约 5 分钟。脚本注释里"Windows 宿主交叉编译 Linux runtime 必失败"这条**没有应验**（`remote-helpers/cline-x86_64-unknown-linux-gnu` 正常产出）。它会先 `bun add` 各平台 `@opentui/core`（实测未改动 `bun.lock`）。
 
-`scripts/build-sidecar-bin.ts` 在 Windows 上直接跑必挂，两个原因：
+`src-tauri/bin/` 整体被 `.gitignore` 忽略，产物不污染仓库。
 
-1. 用 `rustc -vV` 探测 host triple（本机可能没有 Rust）
-2. 无条件交叉编译 Linux remote helpers，Bun 在 Windows 上解压 Linux runtime 会失败（源码注释自己承认：`"Failed to extract executable for 'bun-linux-x64-…'"`）
-
-手动跑上面第 3 步的核心命令即可绕开。`telemetryDefineArgs` 的 `--define` 参数可省略：本地无 `OTEL_*` 环境变量，telemetry 自然禁用，无害。
-
-## 替换部署
+## 停进程（任何部署前必做）
 
 ```cmd
-:: 1. 停进程。顺序很重要：cline-app.exe（Tauri 壳）会自动重新拉起 sidecar，
-::    只杀 code-sidecar 会被重新启动导致文件一直被锁、复制失败！
-::    先杀壳，再杀 sidecar：
+:: 顺序很重要：cline-app.exe（Tauri 壳）会自动重新拉起 sidecar，只杀 sidecar 会被重启。
 taskkill /IM cline-app.exe /F
 taskkill /IM code-sidecar.exe /F
 
-:: 2. 备份旧 exe（只备份一次，别覆盖已有备份）
-cd /d D:\program\Cline
-if not exist code-sidecar.exe.bak ren code-sidecar.exe code-sidecar.exe.bak
-
-:: 3. 覆盖（杀完等 2-3 秒让句柄释放，仍失败就再查残余进程）
-copy /y "E:\project\cline\apps\examples\desktop-app\src-tauri\bin\code-sidecar-x86_64-pc-windows-msvc.exe" "D:\program\Cline\code-sidecar.exe"
-
-:: 4. 验证部署到位（源/目标哈希一致）
-certutil -hashfile "D:\program\Cline\code-sidecar.exe" MD5
-
-:: 5. 【必做】确认没有旧进程存活——桌面版/守护进程会在你杀进程后的几秒内
-::    自动拉起 sidecar，如果新进程在“复制成功”之前就启动了，它加载的仍是
-::    旧代码（磁盘是新文件但进程内存是旧的），必须杀掉重来：
-powershell "Get-Process code-sidecar -ErrorAction SilentlyContinue | Select-Object Id, StartTime"
-:: 判定：无输出（无进程）= 干净；有进程且 StartTime 早于复制时间 = 杀掉再验证一次
-
-:: 6. 启动桌面版（开始菜单 Cline）验证
+:: 【必做】再查一遍孤儿 hub daemon —— 实测强杀壳之后 code-sidecar 起的 daemon
+:: 进程会存活并占用 127.0.0.1:25463，新构建的 sidecar 会 attach 到这个旧 daemon 上，
+:: 磁盘是新的但内存是旧代码。计数必须为 0：
+powershell -Command "@(Get-Process cline-app, code-sidecar -ErrorAction SilentlyContinue).Count"
+:: 同时看 daemon 的实际命令行（dev 布局下应该是 cline-cli 而不是 --cline-hub-daemon 的 code-sidecar）：
+powershell -Command "Get-CimInstance Win32_Process -Filter \"Name='code-sidecar.exe' or Name='cline-cli.exe'\" | Select-Object ProcessName,CommandLine | Format-List"
 ```
+
+## 部署：新布局不能换单个 exe
+
+产物分三个（CLI exe + backend JS + remote helpers），旧安装目录里根本没有 `cline-cli.exe`，所以**必须走完整打包重装**：
+
+```cmd
+cd /d E:\project\cline\apps\examples\desktop-app
+bun run build:binary
+```
+
+产物：`src-tauri/target/release/bundle/nsis/`（安装包）和 `src-tauri/target/release/cline-app.exe`。跑 NSIS 安装或整体替换 `D:\program\Cline`。
+
+首次 cargo 编译全量 crate graph 要几分钟，后续有缓存。
 
 ## 桌面版安装位置速查
 
 - 开始菜单快捷方式：`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Cline.lnk` → TargetPath 即安装目录（本机为 `D:\program\Cline`）
 - 数据目录：`C:\Users\lenovo\.cline`（`data\globalState.json` 看 provider 配置/版本；`data\logs` 看运行日志；`cline-core-service.log` 看后台 sidecar 日志）
 
-## 验证 exe 里确实包含新代码
+## 验证二进制里确实包含新代码
 
-Bun `--compile` 的 JS 是明文嵌入，可直接搜函数名：
+Bun `--compile` 的 JS 是明文嵌入，但**只有字符串字面量能搜**——函数名/变量名会被 minify 重命名。2026-12-08 踩过的坑：用 `encodeHubTransportFrame`（函数名）去搜，在含该代码的 exe 里也能返回 0，误判成"代码没打进去"。
+
+**要搜日志消息里的字符串常量**，例如：
 
 ```cmd
-powershell -Command "$bytes = [IO.File]::ReadAllText('D:\program\Cline\code-sidecar.exe'); [regex]::Matches($bytes, '函数名').Count"
+powershell -Command "$a=[Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes('产物路径.exe')); foreach($n in @('capability.request.published','payloadBytes','Received too big message')){ Write-Output ($n + ' = ' + [regex]::Matches($a,[regex]::Escape($n)).Count) }"
 ```
 
-同理可搜嵌入的依赖版本（如 `zod@4.4.3`、`openai-compatible@3.0.37`、`provider-utils@5.0.30`）来确认安装包内的实际版本——**不要假设官方安装包版本 = 仓库 main 的版本**。
+同理可搜嵌入的依赖版本（如 `zod@4.4.3`、`openai-compatible@3.0.37`）来确认安装包内的实际版本——**不要假设官方安装包版本 = 仓库分支的版本**。
 
 ## 单元/链路测试（替换前先验证）
 
@@ -99,9 +100,10 @@ bunx vitest run src/providers/vendors/openai-compatible.tool-schemas.wire.test.t
 
 ## 大坑提醒
 
-- **桌面版自动升级会覆盖 `code-sidecar.exe`**（官方发版不含本地未提交的修复）。症状复发时按本流程重建重替换一遍即可，全程 <5 分钟。
-- `bun run build:sdk` 改完 SDK 源码必须重跑，运行中的进程不会热加载。
+- **自动更新已彻底失效于自建产物**：`tauri.conf.json` 的 `updater.endpoints: []` **已提交进 `custom` 分支**（2026-12-08 核实），所以新打的壳不会再去官方 URL 拉包覆盖本地构建。旧安装（官方壳）仍会自动更新。
+- `bun run build:sdk` 改完 SDK 源码必须重跑，运行中的进程不会热加载（`build:runtime` 已内置它）。
 - 仓库规则：只用 bun，不用 npm/yarn/pnpm 管理仓库依赖（npm 仅用于全局装 bun 本身）。
+- 本机可能存在**两份 checkout**（例如 `E:\project\cline` 与 `E:\project\clineSrc`）。活跃那份是 `cline`（分支 `custom`）；旧拷贝的 `node_modules` 是指向活跃那份 bun store 的 junction，store 变动后会悬空、`build:sdk` 报一片 `Cannot find module 'zod'`。**改代码前先确认目录**。
 
 ## 桌面版自动更新机制（2026-10-10 已查清并禁用）
 
@@ -116,20 +118,12 @@ bunx vitest run src/providers/vendors/openai-compatible.tool-schemas.wire.test.t
 
 **注意：这只影响自建壳**。已安装的官方壳仍是官方 URL——根治需下次自建壳替换（见下）。在此期间靠不点更新相关 UI 撑着（误点一次 = NSIS 重装覆盖 sidecar）。
 
-## 下次壳+sidecar 一起构建（更新免疫的根治步骤）
+## 完整打包（`build:binary`）前置环境
 
-前置（本机 Windows 尚未安装）：
+2026-12-08 本机已全部就绪（旧文档说"尚未安装"已过期）：
 
-1. Rust ≥1.85：`winget install Rustlang.Rustup` 后 `rustup default stable`（需支持 edition2024）。
-2. MSVC C++ 生成工具（Tauri 链接需要）：VS Build Tools "使用 C++ 的桌面开发"。
-3. WebView2 SDK：Win11 自带。
+1. Rust：本机 `rustc 1.99.0` / `cargo 1.99.0`，host `x86_64-pc-windows-msvc`（≥1.85 即满足 edition2024）。
+2. MSVC：`Visual Studio 生成工具 2022`（含 VC 组件）已装，用 vswhere 可验：`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property displayName`。PATH 上的 `link.exe` 可能解析到 `D:\program\Git\usr\bin\link.exe`（GNU 版），属干扰项，cargo 走 vcvars 自己找。
+3. `tauri-cli 2.12.3` 已就绪；WebView2 SDK：Win11 自带。
 
-构建（在 `apps/examples/desktop-app`）：
-
-```cmd
-bun run build:binary
-```
-
-= `tauri build`（自动跑 beforeBuildCommand：sidecar bin + Next.js webview，然后 cargo release 编译 + NSIS 打包）。首次 cargo 编译全量 crate graph 需几分钟，后续有缓存。产物在 `src-tauri/target/release/bundle/nsis/`（安装包）和 `src-tauri/target/release/cline-app.exe`。
-
-部署：替换整个 `D:\program\Cline`（或跑 NSIS 安装包），之后：壳无更新检测（endpoints 已空）+ sidecar 是本地构建（含所有本地修复）→ 彻底免疫自动更新，无需再手动替换 sidecar。
+`build:binary` = `tauri build`，会自动跑 beforeBuildCommand（含 `build:runtime` + Next.js webview），然后 cargo release 编译 + NSIS 打包。webview 没先编只会让 third-party notices 少一项（构建日志会提示 `webview input list not found ... build webview first`），不阻断。
