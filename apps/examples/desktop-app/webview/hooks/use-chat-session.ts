@@ -252,13 +252,25 @@ function mergeHydratedMessagesWithLive(options: {
 	if (liveDuringHydration.length === 0) {
 		return hydrated;
 	}
+	// Canonical history wraps user prompts in a <user_input> envelope while
+	// live optimistic bubbles carry the raw prompt. Compare the display form
+	// (the same normalization mergeCloudSnapshotWithLive uses), otherwise a
+	// cached live user bubble never matches its hydrated row and switching
+	// back to a session renders the user message twice.
+	const messageKey = (message: ChatMessage) => {
+		const content =
+			message.role === "user"
+				? comparableUserContent(message.content)
+				: message.content;
+		return `${message.role}\u0000${content}\u0000${message.reasoning ?? ""}`;
+	};
 	const hydratedKeyCounts = new Map<string, number>();
 	for (const message of hydrated) {
-		const key = `${message.role}\u0000${message.content}\u0000${message.reasoning ?? ""}`;
+		const key = messageKey(message);
 		hydratedKeyCounts.set(key, (hydratedKeyCounts.get(key) ?? 0) + 1);
 	}
 	const nonDuplicateLive = liveDuringHydration.filter((message) => {
-		const key = `${message.role}\u0000${message.content}\u0000${message.reasoning ?? ""}`;
+		const key = messageKey(message);
 		const hydratedCount = hydratedKeyCounts.get(key) ?? 0;
 		if (hydratedCount > 0) {
 			if (hydratedCount === 1) {
