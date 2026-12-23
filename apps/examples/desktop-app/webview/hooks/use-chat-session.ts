@@ -243,22 +243,28 @@ function mergeHydratedMessagesWithLive(options: {
 	sessionId: string;
 	hydrationStartedAt: number;
 	preserveLiveUserIds?: Set<string>;
-}): ChatMessage[] {
+	fallbackSkew?: number;
+}): { messages: ChatMessage[]; skew: number } {
 	const {
 		hydrated,
 		current,
 		sessionId,
 		hydrationStartedAt,
 		preserveLiveUserIds,
+		fallbackSkew,
 	} = options;
 	const liveDuringHydration = current.filter(
 		(message) =>
 			message.sessionId === sessionId &&
 			message.createdAt >= hydrationStartedAt,
 	);
-	if (liveDuringHydration.length === 0) {
-		return hydrated;
-	}
+	// Canonical rows keep the runtime's timestamps while live rows are stamped
+	// on this process's clock; a sidecar/hub clock ahead of the browser would
+	// otherwise sort an absorbed user row below the locally stamped thinking
+	// bubble of its own turn. The absorbed pair (same message, both clocks)
+	// exposes the offset; merges without one (stale-stream poll, empty live
+	// cache) reuse the session's last measured offset via fallbackSkew so
+	// canonical rows never jump back to the runtime clock mid-turn.
 	// Canonical history wraps user prompts in a <user_input> envelope while
 	// live optimistic bubbles carry the raw prompt. Compare the display form
 	// (the same normalization mergeCloudSnapshotWithLive uses), otherwise a
@@ -279,6 +285,8 @@ function mergeHydratedMessagesWithLive(options: {
 		indexes.push(index);
 		hydratedIndexesByKey.set(key, indexes);
 	}
+	let clockSkew = fallbackSkew ?? 0;
+	let skewMeasured = false;
 	const nonDuplicateLive = liveDuringHydration.filter((message) => {
 		const key = messageKey(message);
 		const indexes = hydratedIndexesByKey.get(key);
@@ -289,38 +297,53 @@ function mergeHydratedMessagesWithLive(options: {
 		if (indexes.length === 0) {
 			hydratedIndexesByKey.delete(key);
 		}
-		// A live bubble absorbed by its canonical row keeps its id when the
-		// optimistic bookkeeping still references it (queued_user_<promptId>
-		// or an outstanding/queued registry entry). Without this a late or
-		// re-delivered chat_queued_prompt_start finds neither the id nor a
-		// tracked bubble and appends the user message a second time.
-		if (
-			matchedIndex !== undefined &&
-			message.role === "user" &&
-			preserveLiveUserIds?.has(message.id)
-		) {
+		if (matchedIndex !== undefined) {
 			const target = reconciled[matchedIndex];
-			const existingImages = target.images ?? [];
-			const additions = (message.images ?? []).filter(
-				(image) =>
-					!existingImages.some(
-						(candidate) =>
-							candidate.data === image.data &&
-							candidate.mediaType === image.mediaType,
-					),
-			);
-			reconciled[matchedIndex] = {
-				...target,
-				id: message.id,
-				images:
-					additions.length > 0
-						? [...existingImages, ...additions]
-						: target.images,
-			};
+			if (!skewMeasured && message.role === "user") {
+				skewMeasured = true;
+				clockSkew = target.createdAt - message.createdAt;
+			}
+			// A live bubble absorbed by its canonical row keeps its id when the
+			// optimistic bookkeeping still references it (queued_user_<promptId>
+			// or an outstanding/queued registry entry). Without this a late or
+			// re-delivered chat_queued_prompt_start finds neither the id nor a
+			// tracked bubble and appends the user message a second time.
+			if (message.role === "user" && preserveLiveUserIds?.has(message.id)) {
+				const existingImages = target.images ?? [];
+				const additions = (message.images ?? []).filter(
+					(image) =>
+						!existingImages.some(
+							(candidate) =>
+								candidate.data === image.data &&
+								candidate.mediaType === image.mediaType,
+						),
+				);
+				reconciled[matchedIndex] = {
+					...target,
+					id: message.id,
+					images:
+						additions.length > 0
+							? [...existingImages, ...additions]
+							: target.images,
+				};
+			}
 		}
 		return false;
 	});
-	return sortMessagesChronologically([...reconciled, ...nonDuplicateLive]);
+	const reconciledRows =
+		clockSkew === 0
+			? reconciled
+			: reconciled.map((message) => ({
+					...message,
+					createdAt: message.createdAt - clockSkew,
+				}));
+	return {
+		messages: sortMessagesChronologically([
+			...reconciledRows,
+			...nonDuplicateLive,
+		]),
+		skew: clockSkew,
+	};
 }
 
 type CloudOptimisticState = {
@@ -742,6 +765,10 @@ export function useChatSession(
 	const liveMessagesBySessionRef = useRef<Record<string, ChatMessage[]>>(
 		liveCache?.messagesBySession ?? {},
 	);
+	// Measured offset between the runtime clock (canonical rows) and this
+	// process's clock (live rows), per session; reused by merges that cannot
+	// measure a same-message pair themselves.
+	const sessionClockSkewRef = useRef<Record<string, number>>({});
 	const statusBySessionRef = useRef<Record<string, ChatSessionStatus>>(
 		liveCache?.statusBySession ?? {},
 	);
@@ -2870,13 +2897,18 @@ export function useChatSession(
 					return;
 				}
 				if (Array.isArray(historyMessages) && historyMessages.length > 0) {
-					const mergedMessages = mergeHydratedMessagesWithLive({
-						hydrated: historyMessages,
-						current: messagesRef.current,
-						sessionId,
-						hydrationStartedAt: pollStartedAt,
-						preserveLiveUserIds: collectPreservedUserIds(messagesRef.current),
-					});
+					const { messages: mergedMessages, skew } =
+						mergeHydratedMessagesWithLive({
+							hydrated: historyMessages,
+							current: messagesRef.current,
+							sessionId,
+							hydrationStartedAt: pollStartedAt,
+							preserveLiveUserIds: collectPreservedUserIds(
+								messagesRef.current,
+							),
+							fallbackSkew: sessionClockSkewRef.current[sessionId],
+						});
+					sessionClockSkewRef.current[sessionId] = skew;
 					// Same as hydration: canonical rows may have replaced live
 					// tool rows, so rebuild the tool routing keys or later
 					// tool events would append instead of updating in place.
@@ -4280,6 +4312,7 @@ export function useChatSession(
 		// bubble is stale and must not resurface if it is reopened from history.
 		if (activeSessionId) {
 			delete liveMessagesBySessionRef.current[activeSessionId];
+			delete sessionClockSkewRef.current[activeSessionId];
 			delete statusBySessionRef.current[activeSessionId];
 			delete outstandingOptimisticBySessionRef.current[activeSessionId];
 			delete queuedOptimisticBySessionRef.current[activeSessionId];
@@ -4488,13 +4521,17 @@ export function useChatSession(
 					const mergeSource =
 						cachedLive.length > 0 ? cachedLive : messagesRef.current;
 					const mergeCutoff = cachedLive.length > 0 ? 0 : hydrationStartedAt;
-					const mergedMessages = mergeHydratedMessagesWithLive({
-						hydrated: msgs,
-						current: mergeSource,
-						sessionId: session.sessionId,
-						hydrationStartedAt: mergeCutoff,
-						preserveLiveUserIds: collectPreservedUserIds(mergeSource),
-					});
+					const { messages: mergedMessages, skew } =
+						mergeHydratedMessagesWithLive({
+							hydrated: msgs,
+							current: mergeSource,
+							sessionId: session.sessionId,
+							hydrationStartedAt: mergeCutoff,
+							preserveLiveUserIds: collectPreservedUserIds(mergeSource),
+							fallbackSkew:
+								sessionClockSkewRef.current[session.sessionId],
+						});
+					sessionClockSkewRef.current[session.sessionId] = skew;
 					// Hub attachment starts forwarding future events but does not replay the
 					// tool.started event for a command already in flight. Rebuild its routing
 					// key from canonical history before those future updates can arrive.
@@ -4764,6 +4801,49 @@ export function useChatSession(
 		[config, environmentId, postSession, status],
 	);
 
+	const truncateSession = useCallback(
+		async (deleteFromRunCount: number): Promise<{
+			newSessionId: string;
+			truncatedFromSessionId: string;
+			messages: ChatMessage[];
+		}> => {
+			const activeSessionId = activeSessionIdRef.current;
+			if (!activeSessionId) {
+				throw new Error("No active session to delete messages from.");
+			}
+			if (BUSY_STATUSES.has(status)) {
+				throw new Error(
+					"Wait for the current turn to finish before deleting messages.",
+				);
+			}
+			const payload = (await postSession({
+				action: "truncate",
+				sessionId: activeSessionId,
+				config,
+				truncateFromRunCount: deleteFromRunCount,
+			})) as { sessionId?: string; truncatedFromSessionId?: string };
+			const newSessionId =
+				typeof payload.sessionId === "string" ? payload.sessionId.trim() : "";
+			if (!newSessionId) {
+				throw new Error("Delete did not return a new session id.");
+			}
+			const truncatedFromSessionId =
+				typeof payload.truncatedFromSessionId === "string"
+					? payload.truncatedFromSessionId
+					: activeSessionId;
+			const nextMessages = await desktopClient.invoke<ChatMessage[]>(
+				"read_session_messages",
+				{
+					environmentId,
+					sessionId: newSessionId,
+					maxMessages: MAX_MESSAGES,
+				},
+			);
+			return { newSessionId, truncatedFromSessionId, messages: nextMessages };
+		},
+		[config, environmentId, postSession, status],
+	);
+
 	const steerPromptInQueue = useCallback(
 		async (promptId?: string) => {
 			const activeSessionId = activeSessionIdRef.current;
@@ -4930,6 +5010,7 @@ export function useChatSession(
 		answerAskQuestion,
 		restoreCheckpoint,
 		forkSession,
+		truncateSession,
 		proceedWhileRunning,
 		abort,
 		stop: abort,

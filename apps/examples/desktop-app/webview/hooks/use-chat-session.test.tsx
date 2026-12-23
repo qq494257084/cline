@@ -4150,7 +4150,9 @@ describe("useChatSession", () => {
 								sessionId: sessionA,
 								role: "user",
 								content: '<user_input mode="act">hello there</user_input>',
-								createdAt: 1,
+								// A sidecar clock ahead of the browser must not sort
+								// the prompt below its own turn's live thinking row.
+								createdAt: Date.now() + 60_000,
 							},
 						];
 					}
@@ -4191,6 +4193,20 @@ describe("useChatSession", () => {
 			current.messages.filter((message) => message.role === "user"),
 		).toHaveLength(1);
 
+		// A live thinking row stamped on the browser clock joins the transcript.
+		// Keep it off the user bubble's millisecond so the chronological sort
+		// tie-break cannot decide the order.
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		await act(async () => {
+			chatEventHandler({
+				sessionId: sessionA,
+				stream: "chat_reasoning",
+				chunk: JSON.stringify({ text: "pondering" }),
+				ts: Date.now(),
+				index: 2,
+			});
+		});
+
 		// Switch away and back; canonical history now holds the prompt.
 		persistUserRow = true;
 		await act(async () => {
@@ -4214,6 +4230,12 @@ describe("useChatSession", () => {
 		);
 		expect(usersAfterSwitchBack).toHaveLength(1);
 		expect(usersAfterSwitchBack[0]?.id).toBe("queued_user_p1");
+		// The prompt stays above its own turn's thinking row despite the
+		// canonical row carrying an ahead-of-browser timestamp.
+		expect(current.messages.map((message) => message.role)).toEqual([
+			"user",
+			"assistant",
+		]);
 
 		// A late re-delivery of the dequeue event must not append a second copy.
 		await act(async () => {
@@ -4222,7 +4244,7 @@ describe("useChatSession", () => {
 				stream: "chat_queued_prompt_start",
 				chunk: JSON.stringify({ promptId: "p1", prompt: "hello there" }),
 				ts: Date.now(),
-				index: 2,
+				index: 3,
 			});
 		});
 		expect(
