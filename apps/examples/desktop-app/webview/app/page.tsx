@@ -2879,10 +2879,15 @@ function ChatThreadPane({
 		[config, onOpenSession],
 	);
 
-	const handleForkSession = useCallback(async () => {
-		const result = await forkSession();
-		openForkedSession(result);
-	}, [forkSession, openForkedSession]);
+	const handleForkSession = useCallback(
+		async (beforeRunCount?: number) => {
+			const result = await forkSession(
+				beforeRunCount !== undefined ? { beforeRunCount } : undefined,
+			);
+			openForkedSession(result);
+		},
+		[forkSession, openForkedSession],
+	);
 	const handleFixCredentials = useCallback(
 		(target: "account" | "models") => {
 			if (target === "account") {

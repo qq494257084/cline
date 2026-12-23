@@ -89,7 +89,10 @@ type ChatMessagesProps = {
 		content: string,
 		runCount: number,
 	) => void | Promise<void>;
-	onForkSession?: () => void | Promise<void>;
+	/** Forks the transcript up to a clicked round into a new session. The
+	 * argument is the sidecar's `forkBeforeRunCount` (trim from that run
+	 * onward), or `undefined` to fork the full transcript. */
+	onForkSession?: (beforeRunCount?: number) => void | Promise<void>;
 	startingLabel?: string;
 	isHistoryPreview?: boolean;
 	errorAction?: { label: string; onClick: () => void | Promise<void> };
@@ -336,6 +339,24 @@ function ChatMessagesImpl({
 		() => buildUserRunCountMap(messages),
 		[messages],
 	);
+	// Fork keeps the clicked round and everything before it, but the Fork
+	// action lives on assistant rows, which buildUserRunCountMap leaves
+	// unmapped. Carry each message's owning run here, plus the newest run, so a
+	// fork can tell whether it targets the last round (nothing after it to trim).
+	const { forkRunCountByMessageId, totalRunCount } = useMemo(() => {
+		const byId = new Map<string, number>();
+		let currentRun = 0;
+		let total = 0;
+		for (const message of messages) {
+			const userRun = userRunCountByMessage.get(message);
+			if (userRun !== undefined) {
+				currentRun = userRun;
+				total = Math.max(total, userRun);
+			}
+			byId.set(message.id, currentRun);
+		}
+		return { forkRunCountByMessageId: byId, totalRunCount: total };
+	}, [messages, userRunCountByMessage]);
 	// Shown only once the latest turn finishes; sending the next message
 	// starts a new turn, which hides it until that turn's changes arrive.
 	const showLastTurnReceipt =
@@ -602,7 +623,16 @@ function ChatMessagesImpl({
 				return next;
 			});
 			try {
-				await Promise.resolve(onForkSession());
+				// The sidecar's forkBeforeRunCount trims everything from that run
+				// onward, so target the run *after* the clicked one to keep this
+				// round and all earlier ones. The last round has nothing after it,
+				// so fork the full transcript rather than an out-of-range run.
+				const runCount = forkRunCountByMessageId.get(messageId);
+				const beforeRunCount =
+					runCount !== undefined && runCount > 0 && runCount < totalRunCount
+						? runCount + 1
+						: undefined;
+				await Promise.resolve(onForkSession(beforeRunCount));
 			} catch (err) {
 				const message =
 					err instanceof Error ? err.message : "Could not fork session.";
@@ -613,7 +643,7 @@ function ChatMessagesImpl({
 				);
 			}
 		},
-		[onForkSession],
+		[onForkSession, forkRunCountByMessageId, totalRunCount],
 	);
 
 	return (

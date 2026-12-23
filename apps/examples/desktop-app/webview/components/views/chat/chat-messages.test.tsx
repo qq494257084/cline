@@ -1223,6 +1223,39 @@ describe("ChatMessages tool disclosures", () => {
 		);
 	});
 
+	it("forks from a middle round by trimming the run after it", async () => {
+		const onForkSession = vi.fn(async () => undefined);
+		await renderMessages(
+			[
+				{ id: "u1", sessionId: "session-1", role: "user", content: "Round one", createdAt: 1 },
+				{ id: "a1", sessionId: "session-1", role: "assistant", content: "Answer one", createdAt: 2 },
+				{ id: "u2", sessionId: "session-1", role: "user", content: "Round two", createdAt: 3 },
+				{ id: "a2", sessionId: "session-1", role: "assistant", content: "Answer two", createdAt: 4 },
+				{ id: "u3", sessionId: "session-1", role: "user", content: "Round three", createdAt: 5 },
+				{ id: "a3", sessionId: "session-1", role: "assistant", content: "Answer three", createdAt: 6 },
+			],
+			{ onForkSession },
+		);
+
+		const forkButtons = container.querySelectorAll<HTMLButtonElement>(
+			'button[aria-label="Fork session"]',
+		);
+		expect(forkButtons).toHaveLength(3);
+
+		// Forking round 1 keeps rounds 1..1: the sidecar trims from the run
+		// after the clicked one, so the target is run 2.
+		await act(async () => forkButtons[0]?.click());
+		expect(onForkSession).toHaveBeenLastCalledWith(2);
+
+		// Forking round 2 keeps rounds 1..2 by trimming from run 3.
+		await act(async () => forkButtons[1]?.click());
+		expect(onForkSession).toHaveBeenLastCalledWith(3);
+
+		// The last round has nothing after it, so fork the full transcript.
+		await act(async () => forkButtons[2]?.click());
+		expect(onForkSession).toHaveBeenLastCalledWith(undefined);
+	});
+
 	it("copies a user message without its transport envelope", async () => {
 		const writeText = vi.fn(async () => undefined);
 		Object.assign(navigator, { clipboard: { writeText } });

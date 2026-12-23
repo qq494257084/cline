@@ -430,7 +430,7 @@ export const MessageBubble = memo(function MessageBubble({
 							disabled={forkDisabled || forkPending}
 							label="Fork session"
 							onClick={() => void onForkSession(message.id)}
-							title="Fork session - copy full message history into a new session"
+							title="Fork session - copy this point and earlier history into a new session"
 						>
 							{forkPending ? (
 								<Loader2 className="h-3 w-3 animate-spin" />
