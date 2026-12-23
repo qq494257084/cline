@@ -22,13 +22,14 @@ import {
 	AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { useFeatureFlags } from "@/hooks/use-feature-flags";
 import { toast } from "@/hooks/use-toast";
 import type {
 	ChatMessage,
 	ChatMessageImage,
 	ChatSessionStatus,
 } from "@/lib/chat-schema";
-import { formatRunError } from "@/lib/run-error";
+import { formatRunError, withoutClinePassOffer } from "@/lib/run-error";
 import type { SessionChangeSet } from "@/lib/session-changes";
 import type { SessionImportTool } from "@/lib/session-import";
 import { cn } from "@/lib/utils";
@@ -157,6 +158,7 @@ function ChatMessagesImpl({
 	onReviewLastTurn,
 	onRetryLastPrompt,
 }: ChatMessagesProps) {
+	const { canPurchase } = useFeatureFlags().capabilities;
 	const hasMessages = messages.length > 0;
 	// Scanned from the tail without copying: this component re-renders on
 	// every stream flush, so a reversed array clone per render would churn
@@ -748,6 +750,7 @@ function ChatMessagesImpl({
 											<MessageBubble
 												activeProcessRowId={activeProcessRowId}
 												agentRole={child.agentRole}
+												canPurchase={canPurchase}
 												isLastAssistantMessage={
 													child.message.role === "assistant" &&
 													lastConversationMessage === child.message
@@ -819,6 +822,7 @@ function ChatMessagesImpl({
 											<MessageBubble
 												activeProcessRowId={activeProcessRowId}
 												agentRole={agentRole}
+												canPurchase={canPurchase}
 												followsWorkingRows={followsWorkingRows}
 												isLastAssistantMessage={
 													message.role === "assistant" &&
@@ -1013,7 +1017,7 @@ function ChatMessagesImpl({
 								{shouldShowErrorBanner ? (
 									<div className="cline-chat-selectable mt-4 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
 										{lastErrorMessage?.content !== error ? (
-											<p>{error}</p>
+											<p>{withoutClinePassOffer(error ?? "", canPurchase)}</p>
 										) : null}
 										{errorAction ? (
 											<Button
