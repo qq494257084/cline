@@ -10,6 +10,7 @@ import {
 import {
 	Check,
 	Copy,
+	Trash2,
 	Loader2,
 	PencilIcon,
 	SplitIcon,
@@ -144,6 +145,10 @@ export const MessageBubble = memo(function MessageBubble({
 	restoreError,
 	wasCopied = false,
 	onForkSession,
+	onDeleteMessages,
+	deleteDisabled,
+	deletePending,
+	deleteError,
 	forkDisabled = false,
 	forkPending = false,
 	forkError,
@@ -179,6 +184,14 @@ export const MessageBubble = memo(function MessageBubble({
 	restoreError?: string;
 	wasCopied?: boolean;
 	onForkSession?: (messageId: string) => void | Promise<void>;
+	/** Deletes this user run and every run after it from the session. */
+	onDeleteMessages?: (
+		messageId: string,
+		runCount: number,
+	) => void | Promise<void>;
+	deleteDisabled?: boolean;
+	deletePending?: boolean;
+	deleteError?: string;
 	forkDisabled?: boolean;
 	forkPending?: boolean;
 	forkError?: string;
@@ -375,6 +388,20 @@ export const MessageBubble = memo(function MessageBubble({
 								)}
 							</MessageAction>
 						) : null}
+						{onDeleteMessages && runCount ? (
+							<MessageAction
+								disabled={deleteDisabled || deletePending}
+								label="Delete from this message"
+								onClick={() => void onDeleteMessages(message.id, runCount)}
+								title="Delete this message and everything after it"
+							>
+								{deletePending ? (
+									<Loader2 className="h-3.5 w-3.5 animate-spin" />
+								) : (
+									<Trash2 className="h-3.5 w-3.5" />
+								)}
+							</MessageAction>
+						) : null}
 						{checkpoint ? (
 							<MessageAction
 								disabled={restoreDisabled || restorePending}
@@ -401,6 +428,11 @@ export const MessageBubble = memo(function MessageBubble({
 					{editError ? (
 						<div className="text-right text-xs text-destructive">
 							{editError}
+						</div>
+					) : null}
+					{deleteError ? (
+						<div className="text-right text-xs text-destructive">
+							{deleteError}
 						</div>
 					) : null}
 				</>

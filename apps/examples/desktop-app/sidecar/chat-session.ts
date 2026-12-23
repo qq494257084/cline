@@ -2310,6 +2310,166 @@ async function handleForkUnlocked(
 	};
 }
 
+/** Deletes a user run and every run after it by re-starting the session with
+ * the surviving transcript. Unlike fork/edit the workspace is left untouched
+ * and the source session is expected to be deleted by the caller. */
+async function handleTruncate(
+	ctx: SidecarContext,
+	request: ChatSessionCommandRequest,
+): Promise<unknown> {
+	const sourceSessionId = request.sessionId?.trim();
+	if (!sourceSessionId) throw new Error("sessionId is required");
+	const deleteFromRunCount = request.truncateFromRunCount;
+	if (
+		typeof deleteFromRunCount !== "number" ||
+		!Number.isInteger(deleteFromRunCount) ||
+		deleteFromRunCount < 2
+	) {
+		throw new Error(
+			"truncateFromRunCount must be an integer >= 2; delete the session to remove its first run",
+		);
+	}
+	const binding = getSessionRuntimeBinding(
+		ctx,
+		sourceSessionId,
+		readEnvironmentId(request.config),
+	);
+	const manager = binding.sessionManager;
+	const liveSourceSession = ctx.liveSessions.get(sourceSessionId);
+	if (liveSourceSession && hasActiveWorkspaceTurn(liveSourceSession)) {
+		throw new Error(WORKSPACE_RESTORE_BUSY_ERROR);
+	}
+	const sourceSession = await manager.get(sourceSessionId);
+	if (
+		sourceSession?.status === "running" ||
+		sourceSession?.status === "pending"
+	) {
+		throw new Error(WORKSPACE_RESTORE_BUSY_ERROR);
+	}
+	const sourceMessages =
+		binding.kind === "ssh"
+			? await manager.readMessages(sourceSessionId)
+			: (readPersistedChatMessages(sourceSessionId) ??
+				liveSourceSession?.messages);
+	if (!sourceMessages?.length) {
+		throw new Error(`No messages found for session ${sourceSessionId}`);
+	}
+	const trimmedMessages = trimMessagesBeforeUserRun(
+		sourceMessages,
+		deleteFromRunCount,
+	);
+	if (!trimmedMessages.length) {
+		throw new Error("Nothing would remain after deleting from the first run");
+	}
+	const sourceMetadata =
+		(sourceSession?.metadata && typeof sourceSession.metadata === "object"
+			? (sourceSession.metadata as JsonRecord)
+			: undefined) ??
+		(binding.kind === "local"
+			? readSessionMetadata(sourceSessionId)
+			: undefined);
+	const liveConfig = liveSourceSession?.config;
+	const baseConfig: JsonRecord = {
+		...(liveConfig ?? {}),
+		...(request.config ?? {}),
+		sessionId: undefined,
+		environmentId: binding.environmentId,
+		provider:
+			sourceSession?.provider ||
+			liveConfig?.provider ||
+			request.config?.provider ||
+			request.config?.providerId ||
+			"",
+		model:
+			sourceSession?.model ||
+			liveConfig?.model ||
+			request.config?.model ||
+			request.config?.modelId ||
+			"",
+		cwd:
+			sourceSession?.cwd ||
+			sourceSession?.workspaceRoot ||
+			liveConfig?.cwd ||
+			request.config?.cwd ||
+			request.config?.workspaceRoot ||
+			request.config?.workspace_root ||
+			"",
+		workspaceRoot:
+			sourceSession?.workspaceRoot ||
+			sourceSession?.cwd ||
+			liveConfig?.workspaceRoot ||
+			request.config?.workspaceRoot ||
+			request.config?.workspace_root ||
+			request.config?.cwd ||
+			"",
+	};
+	const config =
+		binding.kind === "ssh"
+			? await withRemoteProviderCredentials(baseConfig)
+			: baseConfig;
+	// A truncation continues the same conversation rather than branching it:
+	// drop fork provenance and the checkpoint history, whose snapshots live on
+	// the source session and are removed together with it.
+	const truncatedMetadata: JsonRecord = { ...(sourceMetadata ?? {}) };
+	delete truncatedMetadata.fork;
+	delete truncatedMetadata.checkpoint;
+	const systemPrompt =
+		binding.kind === "ssh"
+			? readExplicitSystemPrompt(config)
+			: await resolveSystemPrompt(config);
+	let newSessionId = "";
+	const started = await manager.start({
+		...splitCoreSessionConfig(
+			buildCoreSessionConfig(
+				{
+					...config,
+					systemPrompt,
+				},
+				ctx.telemetryUser,
+				createDesktopMistakeRecovery(ctx, () => newSessionId),
+			) as unknown as ClineCoreStartConfig,
+		),
+		source: SessionSource.DESKTOP,
+		interactive: true,
+		sessionMetadata: truncatedMetadata,
+		toolPolicies: resolveToolPolicies(config),
+		initialMessages: trimmedMessages,
+	});
+	newSessionId = started.sessionId;
+	let sessionMessages = trimmedMessages;
+	try {
+		const read = await manager.readMessages(newSessionId);
+		if (read.length > 0) {
+			sessionMessages = read;
+		}
+	} catch {}
+	if (binding.kind === "local") {
+		persistSessionMessages(newSessionId, sessionMessages);
+	}
+	ctx.liveSessions.set(
+		newSessionId,
+		createLiveSession(baseConfig, {
+			environmentId: binding.environmentId,
+			messages: sessionMessages,
+			prompt: derivePromptFromMessages(sessionMessages),
+			title:
+				binding.kind === "local"
+					? readSessionMetadataTitle(sourceSessionId)
+					: typeof sourceMetadata?.title === "string"
+						? sourceMetadata.title
+						: undefined,
+			status: "idle",
+		}),
+	);
+	ctx.sessionEnvironmentIds.set(newSessionId, binding.environmentId);
+	sendPromptsInQueueSnapshot(ctx, newSessionId);
+	return {
+		sessionId: newSessionId,
+		truncatedFromSessionId: sourceSessionId,
+		deleteFromRunCount,
+	};
+}
+
 async function handleReset(
 	ctx: SidecarContext,
 	request: ChatSessionCommandRequest,
@@ -2563,6 +2723,7 @@ const ACTION_HANDLERS: Record<
 	stop: handleStop,
 	abort: handleAbort,
 	fork: handleFork,
+	truncate: handleTruncate,
 	reset: handleReset,
 	restore_checkpoint: handleRestoreCheckpoint,
 	pending_prompts: handlePendingPrompts,

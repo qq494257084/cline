@@ -93,6 +93,8 @@ type ChatMessagesProps = {
 	 * argument is the sidecar's `forkBeforeRunCount` (trim from that run
 	 * onward), or `undefined` to fork the full transcript. */
 	onForkSession?: (beforeRunCount?: number) => void | Promise<void>;
+	/** Deletes a user run and every run after it from the session. */
+	onDeleteFromRun?: (runCount: number) => void | Promise<void>;
 	startingLabel?: string;
 	isHistoryPreview?: boolean;
 	errorAction?: { label: string; onClick: () => void | Promise<void> };
@@ -145,6 +147,7 @@ function ChatMessagesImpl({
 	onRestoreCheckpoint,
 	onEditMessage,
 	onForkSession,
+	onDeleteFromRun,
 	startingLabel,
 	isHistoryPreview = false,
 	errorAction,
@@ -255,11 +258,17 @@ function ChatMessagesImpl({
 		content: string;
 		runCount: number;
 	} | null>(null);
+	const [deleteConfirmation, setDeleteConfirmation] = useState<{
+		messageId: string;
+		runCount: number;
+	} | null>(null);
 	const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
 	const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
 	const [editErrors, setEditErrors] = useState<Record<string, string>>({});
 	const [forkingMessageId, setForkingMessageId] = useState<string | null>(null);
 	const [forkErrors, setForkErrors] = useState<Record<string, string>>({});
+	const [deletingMessageId, setDeletingMessageId] = useState<string | null>(null);
+	const [deleteErrors, setDeleteErrors] = useState<Record<string, string>>({});
 	const [expandedImage, setExpandedImage] = useState<{
 		sessionId: string | null;
 		image: ChatMessageImage;
@@ -267,6 +276,7 @@ function ChatMessagesImpl({
 	const sessionVersioningPending =
 		editingMessageId !== null ||
 		forkingMessageId !== null ||
+		deletingMessageId !== null ||
 		Object.values(checkpointActions).includes("undoing");
 	const visibleExpandedImage =
 		expandedImage?.sessionId === sessionId ? expandedImage.image : null;
@@ -370,6 +380,7 @@ function ChatMessagesImpl({
 		void sessionId;
 		setCheckpointConfirmation(null);
 		setEditConfirmation(null);
+		setDeleteConfirmation(null);
 	}, [sessionId]);
 
 	useEffect(() => {
@@ -567,6 +578,42 @@ function ChatMessagesImpl({
 			setEditConfirmation({ messageId, content, runCount });
 		},
 		[],
+	);
+	const requestDeleteMessages = useCallback(
+		(messageId: string, runCount: number) => {
+			setDeleteConfirmation({ messageId, runCount });
+		},
+		[],
+	);
+	const handleDeleteMessages = useCallback(
+		async (messageId: string, runCount: number) => {
+			if (!onDeleteFromRun) {
+				return;
+			}
+			setDeletingMessageId(messageId);
+			setDeleteErrors((prev) => {
+				if (!prev[messageId]) {
+					return prev;
+				}
+				const next = { ...prev };
+				delete next[messageId];
+				return next;
+			});
+			try {
+				await Promise.resolve(onDeleteFromRun(runCount));
+			} catch (err) {
+				const message =
+					err instanceof Error
+						? err.message
+						: "Could not delete messages from this point.";
+				setDeleteErrors((prev) => ({ ...prev, [messageId]: message }));
+			} finally {
+				setDeletingMessageId((current) =>
+					current === messageId ? null : current,
+				);
+			}
+		},
+		[onDeleteFromRun],
 	);
 	// Stable identity so memoized MessageBubbles skip re-rendering on stream
 	// flushes; an inline lambda here would invalidate every bubble per flush.
@@ -826,6 +873,19 @@ function ChatMessagesImpl({
 												}
 												forkPending={forkingMessageId === message.id}
 												forkError={forkErrors[message.id]}
+												onDeleteMessages={
+													onDeleteFromRun ? requestDeleteMessages : undefined
+												}
+												deleteDisabled={
+													!onDeleteFromRun ||
+													status === "starting" ||
+													status === "running" ||
+													status === "stopping" ||
+													isSessionSwitching ||
+													sessionVersioningPending
+												}
+												deletePending={deletingMessageId === message.id}
+												deleteError={deleteErrors[message.id]}
 												onFixCredentials={onFixCredentials}
 												onRetryLastPrompt={
 													onRetryLastPrompt &&
@@ -1050,6 +1110,45 @@ function ChatMessagesImpl({
 								}}
 							>
 								Continue
+							</AlertDialogAction>
+						</AlertDialogFooter>
+					</AlertDialogContent>
+				</AlertDialog>
+				<AlertDialog
+					open={deleteConfirmation !== null}
+					onOpenChange={(open) => {
+						if (!open) {
+							setDeleteConfirmation(null);
+						}
+					}}
+				>
+					<AlertDialogContent>
+						<AlertDialogHeader>
+							<AlertDialogTitle>
+								Delete this message and everything after it?
+							</AlertDialogTitle>
+							<AlertDialogDescription>
+								This round and all later rounds — including assistant and
+								system messages — are permanently removed from the session.
+								Workspace files are left exactly as they are.
+							</AlertDialogDescription>
+						</AlertDialogHeader>
+						<AlertDialogFooter>
+							<AlertDialogCancel>Cancel</AlertDialogCancel>
+							<AlertDialogAction
+								className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+								onClick={() => {
+									const confirmation = deleteConfirmation;
+									setDeleteConfirmation(null);
+									if (confirmation) {
+										void handleDeleteMessages(
+											confirmation.messageId,
+											confirmation.runCount,
+										);
+									}
+								}}
+							>
+								Delete
 							</AlertDialogAction>
 						</AlertDialogFooter>
 					</AlertDialogContent>

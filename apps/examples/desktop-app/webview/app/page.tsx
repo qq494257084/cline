@@ -1621,6 +1621,7 @@ function ChatThreadPane({
 		answerAskQuestion,
 		restoreCheckpoint,
 		forkSession,
+		truncateSession,
 		proceedWhileRunning,
 		reset,
 		abort,
@@ -2906,6 +2907,54 @@ function ChatThreadPane({
 		},
 		[forkSession, openForkedSession],
 	);
+	const handleDeleteFromRun = useCallback(
+		async (runCount: number) => {
+			const result = await truncateSession(runCount);
+			// Open the truncated session first so the pane never points at the
+			// session that is about to be removed from history.
+			onOpenSession?.({
+				sessionId: result.newSessionId,
+				environmentId: config.environmentId,
+				status: "completed",
+				provider: config.provider,
+				model: config.model,
+				cwd: config.cwd ?? config.workspaceRoot,
+				workspaceRoot: config.workspaceRoot,
+				startedAt: new Date().toISOString(),
+			});
+			try {
+				const deleted = await desktopClient.invoke<boolean>(
+					"delete_chat_session",
+					{
+						sessionId: result.truncatedFromSessionId,
+						environmentId,
+					},
+				);
+				if (deleted) {
+					window.dispatchEvent(
+						new CustomEvent("cline:session-deleted", {
+							detail: {
+								sessionId: result.truncatedFromSessionId,
+								environmentId,
+							},
+						}),
+					);
+					onDeleteSession?.(result.truncatedFromSessionId, threadId);
+				}
+			} catch {
+				// The truncated session is already open; a leftover original row is
+				// cosmetic and can still be removed from history manually.
+			}
+		},
+		[
+			config,
+			environmentId,
+			onDeleteSession,
+			onOpenSession,
+			threadId,
+			truncateSession,
+		],
+	);
 
 	const visibleHistorySession =
 		historySession?.sessionId &&
@@ -3582,6 +3631,9 @@ function ChatThreadPane({
 										isCloudSession ? undefined : handleRestoreCheckpoint
 									}
 									onForkSession={isCloudSession ? undefined : handleForkSession}
+									onDeleteFromRun={
+										isCloudSession ? undefined : handleDeleteFromRun
+									}
 									onProceedWhileRunning={
 										isCloudSession ? undefined : proceedWhileRunning
 									}

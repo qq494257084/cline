@@ -28,6 +28,8 @@ export type ChatSessionCommandRequest = {
 	promptId?: string;
 	checkpointRunCount?: number;
 	forkBeforeRunCount?: number;
+	/** Deletes this user run and every run after it from the session. */
+	truncateFromRunCount?: number;
 	delivery?: "queue" | "steer";
 	config?: JsonRecord;
 	attachments?: ChatTurnAttachments;
