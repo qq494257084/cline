@@ -242,8 +242,15 @@ function mergeHydratedMessagesWithLive(options: {
 	current: ChatMessage[];
 	sessionId: string;
 	hydrationStartedAt: number;
+	preserveLiveUserIds?: Set<string>;
 }): ChatMessage[] {
-	const { hydrated, current, sessionId, hydrationStartedAt } = options;
+	const {
+		hydrated,
+		current,
+		sessionId,
+		hydrationStartedAt,
+		preserveLiveUserIds,
+	} = options;
 	const liveDuringHydration = current.filter(
 		(message) =>
 			message.sessionId === sessionId &&
@@ -264,25 +271,56 @@ function mergeHydratedMessagesWithLive(options: {
 				: message.content;
 		return `${message.role}\u0000${content}\u0000${message.reasoning ?? ""}`;
 	};
-	const hydratedKeyCounts = new Map<string, number>();
-	for (const message of hydrated) {
+	const reconciled = [...hydrated];
+	const hydratedIndexesByKey = new Map<string, number[]>();
+	for (const [index, message] of hydrated.entries()) {
 		const key = messageKey(message);
-		hydratedKeyCounts.set(key, (hydratedKeyCounts.get(key) ?? 0) + 1);
+		const indexes = hydratedIndexesByKey.get(key) ?? [];
+		indexes.push(index);
+		hydratedIndexesByKey.set(key, indexes);
 	}
 	const nonDuplicateLive = liveDuringHydration.filter((message) => {
 		const key = messageKey(message);
-		const hydratedCount = hydratedKeyCounts.get(key) ?? 0;
-		if (hydratedCount > 0) {
-			if (hydratedCount === 1) {
-				hydratedKeyCounts.delete(key);
-			} else {
-				hydratedKeyCounts.set(key, hydratedCount - 1);
-			}
-			return false;
+		const indexes = hydratedIndexesByKey.get(key);
+		if (!indexes?.length) {
+			return true;
 		}
-		return true;
+		const matchedIndex = indexes.shift();
+		if (indexes.length === 0) {
+			hydratedIndexesByKey.delete(key);
+		}
+		// A live bubble absorbed by its canonical row keeps its id when the
+		// optimistic bookkeeping still references it (queued_user_<promptId>
+		// or an outstanding/queued registry entry). Without this a late or
+		// re-delivered chat_queued_prompt_start finds neither the id nor a
+		// tracked bubble and appends the user message a second time.
+		if (
+			matchedIndex !== undefined &&
+			message.role === "user" &&
+			preserveLiveUserIds?.has(message.id)
+		) {
+			const target = reconciled[matchedIndex];
+			const existingImages = target.images ?? [];
+			const additions = (message.images ?? []).filter(
+				(image) =>
+					!existingImages.some(
+						(candidate) =>
+							candidate.data === image.data &&
+							candidate.mediaType === image.mediaType,
+					),
+			);
+			reconciled[matchedIndex] = {
+				...target,
+				id: message.id,
+				images:
+					additions.length > 0
+						? [...existingImages, ...additions]
+						: target.images,
+			};
+		}
+		return false;
 	});
-	return sortMessagesChronologically([...hydrated, ...nonDuplicateLive]);
+	return sortMessagesChronologically([...reconciled, ...nonDuplicateLive]);
 }
 
 type CloudOptimisticState = {
@@ -940,6 +978,26 @@ export function useChatSession(
 		liveToolMessageIdsRef.current = {};
 		liveToolInputsRef.current = {};
 		pendingToolOutputRef.current = new Map();
+	}, []);
+
+	// Live user bubbles the optimistic bookkeeping still references must keep
+	// their id when a hydration merge absorbs them into a canonical row: a
+	// late or re-delivered chat_queued_prompt_start looks the bubble up by id
+	// (queued_user_<promptId>) or by registry membership, and appends the user
+	// message a second time when both are gone.
+	const collectPreservedUserIds = useCallback((source: ChatMessage[]) => {
+		const ids = new Set<string>();
+		for (const message of source) {
+			if (message.role !== "user") continue;
+			if (
+				message.id.startsWith("queued_user_") ||
+				outstandingOptimisticUserIdsRef.current.has(message.id) ||
+				queuedOptimisticBubbleIdsRef.current.has(message.id)
+			) {
+				ids.add(message.id);
+			}
+		}
+		return ids;
 	}, []);
 
 	const applyCloudSnapshotMessages = useCallback(
@@ -2817,6 +2875,7 @@ export function useChatSession(
 						current: messagesRef.current,
 						sessionId,
 						hydrationStartedAt: pollStartedAt,
+						preserveLiveUserIds: collectPreservedUserIds(messagesRef.current),
 					});
 					// Same as hydration: canonical rows may have replaced live
 					// tool rows, so rebuild the tool routing keys or later
@@ -2878,6 +2937,7 @@ export function useChatSession(
 		status,
 		setPromptsInQueue,
 		environmentId,
+		collectPreservedUserIds,
 	]);
 
 	// ---- Shared: start a new session via RPC ----
@@ -4433,6 +4493,7 @@ export function useChatSession(
 						current: mergeSource,
 						sessionId: session.sessionId,
 						hydrationStartedAt: mergeCutoff,
+						preserveLiveUserIds: collectPreservedUserIds(mergeSource),
 					});
 					// Hub attachment starts forwarding future events but does not replay the
 					// tool.started event for a command already in flight. Rebuild its routing
@@ -4647,6 +4708,7 @@ export function useChatSession(
 			applyCloudSnapshotMessages,
 			clearAbortFallbackTimeout,
 			clearLiveToolRefs,
+			collectPreservedUserIds,
 			discardPendingStream,
 			environmentId,
 			refreshPromptsInQueue,

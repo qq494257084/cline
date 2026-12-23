@@ -4127,6 +4127,109 @@ describe("useChatSession", () => {
 		});
 	});
 
+	it("does not duplicate the user bubble when a late queued-start lands after switching back", async () => {
+		// Switching away caches the live transcript; switching back merges it
+		// with canonical history. The absorbed optimistic bubble must keep its
+		// queued_user_<promptId> identity so a late (or re-delivered)
+		// chat_queued_prompt_start is a no-op instead of appending a copy.
+		const sessionA = "session-switch-a";
+		const sessionB = "session-switch-b";
+		let persistUserRow = false;
+		invokeMock.mockImplementation(
+			async (command: string, args?: Record<string, unknown>) => {
+				if (command === "get_process_context") {
+					return { cwd: "/workspace/cline", workspaceRoot: "/workspace/cline" };
+				}
+				if (command === "read_session_messages") {
+					const sessionId = (args as { sessionId?: string } | undefined)
+						?.sessionId;
+					if (sessionId === sessionA && persistUserRow) {
+						return [
+							{
+								id: "canonical-user",
+								sessionId: sessionA,
+								role: "user",
+								content: '<user_input mode="act">hello there</user_input>',
+								createdAt: 1,
+							},
+						];
+					}
+					return [];
+				}
+				if (command === "chat_session_command") {
+					const request = args?.request as
+						| { action?: string; sessionId?: string }
+						| undefined;
+					if (request?.action === "attach") {
+						return { sessionId: request.sessionId, status: "running" };
+					}
+					return { promptsInQueue: [] };
+				}
+				return [];
+			},
+		);
+
+		await act(async () => {
+			await current.hydrateSession({
+				sessionId: sessionA,
+				origin: "local",
+				status: "running",
+				startedAt: "2026-09-01T00:00:00Z",
+			});
+		});
+		const chatEventHandler = handlerFor("chat_event");
+		await act(async () => {
+			chatEventHandler({
+				sessionId: sessionA,
+				stream: "chat_queued_prompt_start",
+				chunk: JSON.stringify({ promptId: "p1", prompt: "hello there" }),
+				ts: Date.now(),
+				index: 1,
+			});
+		});
+		expect(
+			current.messages.filter((message) => message.role === "user"),
+		).toHaveLength(1);
+
+		// Switch away and back; canonical history now holds the prompt.
+		persistUserRow = true;
+		await act(async () => {
+			await current.hydrateSession({
+				sessionId: sessionB,
+				origin: "local",
+				status: "idle",
+				startedAt: "2026-09-01T00:00:00Z",
+			});
+		});
+		await act(async () => {
+			await current.hydrateSession({
+				sessionId: sessionA,
+				origin: "local",
+				status: "running",
+				startedAt: "2026-09-01T00:00:00Z",
+			});
+		});
+		const usersAfterSwitchBack = current.messages.filter(
+			(message) => message.role === "user",
+		);
+		expect(usersAfterSwitchBack).toHaveLength(1);
+		expect(usersAfterSwitchBack[0]?.id).toBe("queued_user_p1");
+
+		// A late re-delivery of the dequeue event must not append a second copy.
+		await act(async () => {
+			chatEventHandler({
+				sessionId: sessionA,
+				stream: "chat_queued_prompt_start",
+				chunk: JSON.stringify({ promptId: "p1", prompt: "hello there" }),
+				ts: Date.now(),
+				index: 2,
+			});
+		});
+		expect(
+			current.messages.filter((message) => message.role === "user"),
+		).toHaveLength(1);
+	});
+
 	it("keeps an optimistic queue entry across a stale empty snapshot", async () => {
 		// A pre-enqueue prompts_in_queue_state snapshot must not erase the row
 		// the composer just showed; a later snapshot that acknowledges the same
