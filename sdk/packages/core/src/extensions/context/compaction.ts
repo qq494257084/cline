@@ -1,4 +1,7 @@
-import { estimateRequestInputTokens } from "@cline/shared";
+import {
+	estimateRequestInputTokens,
+	type MessageWithMetadata,
+} from "@cline/shared";
 import { resolveConnectionProviderConfig } from "../../services/llms/handler-factory";
 import {
 	captureCompactionBudgetEmergency,
@@ -33,6 +36,125 @@ import {
 	MAX_INPUT_UNDERESTIMATE_FACTOR,
 	resolveEffectiveMaxInputTokens,
 } from "./compaction-shared";
+import { findLastTurnStartIndex } from "./compaction-shared";
+import { truncateMessageText } from "./budget-projection/project";
+
+/** Post-compaction transcripts should fit this fraction of the window. */
+const COMPACTION_RESULT_FIT_RATIO = 0.75;
+/** Per-message cap passes (fraction of the window), coarse to fine. */
+const COMPACTION_MESSAGE_CAP_RATIOS = [0.25, 0.1, 0.05];
+/** Rough chars/token used to turn a token cap into a text cap. */
+const COMPACTION_CHARS_PER_TOKEN = 3;
+
+/**
+ * Recursive string cap for block payloads `truncateMessageText` leaves
+ * alone: a monster usually lives in a `tool_use` input (a multi-MB file
+ * write) or a reasoning block, not in plain text blocks.
+ */
+function truncateStringsForCap(value: unknown, maxChars: number): unknown {
+	if (typeof value === "string") {
+		if (value.length <= maxChars) {
+			return value;
+		}
+		return `${value.slice(0, maxChars)}\n...[truncated ${value.length - maxChars} chars]`;
+	}
+	if (Array.isArray(value)) {
+		return value.map((item) => truncateStringsForCap(item, maxChars));
+	}
+	if (value && typeof value === "object") {
+		const capped: Record<string, unknown> = {};
+		for (const [key, item] of Object.entries(value)) {
+			capped[key] = truncateStringsForCap(item, maxChars);
+		}
+		return capped;
+	}
+	return value;
+}
+
+function truncateMessageForCap(
+	message: MessageWithMetadata,
+	maxChars: number,
+): MessageWithMetadata {
+	const truncated = truncateMessageText(message, maxChars);
+	if (typeof truncated.content === "string") {
+		return truncated;
+	}
+	// One budget per message, spent block by block: a message carrying
+	// several monster strings (tool_use inputs, media payloads...) must
+	// not get maxChars per string.
+	let remaining = maxChars;
+	return {
+		...truncated,
+		content: truncated.content.map((block) => {
+			const size = JSON.stringify(block).length;
+			if (size <= remaining) {
+				remaining -= size;
+				return block;
+			}
+			// Block-type agnostic: whatever carries the monster (tool_use
+			// input, thinking text, media payload...), cap its strings.
+			const capped = truncateStringsForCap(
+				block,
+				Math.max(64, remaining),
+			) as typeof block;
+			remaining = Math.max(0, remaining - JSON.stringify(capped).length);
+			return capped;
+		}),
+	};
+}
+
+/**
+ * The preserved live tail keeps recent messages verbatim, so a single
+ * monster tool result can alone exceed the model window and leave the
+ * post-compaction context over budget (the context ring stays pinned at
+ * 100%). Cap such messages in place — the message and its tool pairing
+ * survive, only its text shrinks — until the transcript fits a safe
+ * fraction of the window. The latest typed user prompt is never touched.
+ */
+function capOversizedResultMessages(
+	messages: MessageWithMetadata[],
+	estimateMessageTokens: (message: MessageWithMetadata) => number,
+	maxInputTokens: number,
+): MessageWithMetadata[] {
+	const targetTokens = maxInputTokens * COMPACTION_RESULT_FIT_RATIO;
+	const totalTokensOf = (list: MessageWithMetadata[]) =>
+		list.reduce((total, message) => total + estimateMessageTokens(message), 0);
+	if (totalTokensOf(messages) <= targetTokens) {
+		return messages;
+	}
+	const promptIndex = findLastTurnStartIndex(messages);
+	let capped = messages;
+	for (const ratio of COMPACTION_MESSAGE_CAP_RATIOS) {
+		const capTokens = Math.max(4_000, Math.floor(maxInputTokens * ratio));
+		const capChars = capTokens * COMPACTION_CHARS_PER_TOKEN;
+		capped = capped.map((message, index) =>
+			index === promptIndex || estimateMessageTokens(message) <= capTokens
+				? message
+				: truncateMessageForCap(message, capChars),
+		);
+		if (totalTokensOf(capped) <= targetTokens) {
+			break;
+		}
+	}
+	// Distributed mass: many mid-size messages can still overflow the
+	// window together; squeeze every message (but the live prompt) into
+	// an equal share of the target as a last resort.
+	if (totalTokensOf(capped) > targetTokens) {
+		const uniformChars = Math.max(
+			64,
+			Math.floor(
+				(targetTokens * 0.9 * COMPACTION_CHARS_PER_TOKEN) /
+					Math.max(1, capped.length),
+			),
+		);
+		capped = capped.map((message, index) =>
+			index === promptIndex
+				? message
+				: truncateMessageForCap(message, uniformChars),
+		);
+	}
+	return capped;
+}
 
 export interface ContextPipelinePrepareTurnInput {
 	agentId: string;
@@ -601,6 +723,28 @@ export function createContextCompactionPrepareTurn(
 		};
 
 		if (result?.messages) {
+			const originalMessages = result.messages;
+			const cappedMessages = capOversizedResultMessages(
+				originalMessages,
+				estimateMessageTokens,
+				maxInputTokens,
+			);
+			if (cappedMessages !== originalMessages) {
+				config.logger?.log(
+					"Context compaction capped oversized tail messages",
+					{
+						severity: "info",
+						messagesCapped: cappedMessages.filter(
+							(message, index) => message !== originalMessages[index],
+						).length,
+						tokensAfterCap: cappedMessages.reduce(
+							(total, message) => total + estimateMessageTokens(message),
+							0,
+						),
+					},
+				);
+				result = { ...result, messages: cappedMessages };
+			}
 			const afterMessageTokens = result.messages.reduce(
 				(total: number, message) => total + estimateMessageTokens(message),
 				0,

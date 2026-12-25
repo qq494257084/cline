@@ -2064,11 +2064,22 @@ function ChatThreadPane({
 		setContextWindowOverride(stored);
 	}, [contextWindowSessionKey]);
 	useEffect(() => {
-		if (config.contextWindow === contextWindowOverride) {
+		// Core resolves the auto-compaction budget from the session config's
+		// context window; models absent from the bundled catalog (provider-only
+		// ids) otherwise run with no budget and auto-compaction silently never
+		// triggers while the meter still shows the catalog window. Fall back to
+		// the catalog value the meter displays so both agree.
+		const effectiveContextWindow = contextWindowOverride ?? modelContextWindow;
+		if (config.contextWindow === effectiveContextWindow) {
 			return;
 		}
-		setConfig((prev) => ({ ...prev, contextWindow: contextWindowOverride }));
-	}, [config.contextWindow, contextWindowOverride, setConfig]);
+		setConfig((prev) => ({ ...prev, contextWindow: effectiveContextWindow }));
+	}, [
+		config.contextWindow,
+		contextWindowOverride,
+		modelContextWindow,
+		setConfig,
+	]);
 	const handleContextWindowOverrideChange = useCallback(
 		(tokens: number | null) => {
 			if (contextWindowSessionKey) {

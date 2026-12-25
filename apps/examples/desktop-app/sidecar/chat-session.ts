@@ -37,6 +37,7 @@ import {
 	buildClineSystemPrompt,
 	type ConsecutiveMistakeLimitContext,
 	type ConsecutiveMistakeLimitDecision,
+	estimateRequestInputTokens,
 	formatUserCommandBlock,
 	type SessionPluginIssue,
 } from "@cline/shared";
@@ -235,6 +236,19 @@ async function compactSession(
 	if (!updated) {
 		throw new Error("Compaction could not be saved. Try again.");
 	}
+	// The context meter renders the last request's provider usage, which stays
+	// stale after a compaction; push the compacted working-context estimate so
+	// the webview can refresh the ring immediately.
+	sendEvent(ctx, "session_context_compacted", {
+		sessionId,
+		messagesBefore: messages.length,
+		messagesAfter: result.messages.length,
+		estimatedContextTokens: estimateRequestInputTokens({
+			systemPrompt: result.systemPrompt ?? "",
+			messages: result.messages,
+			tools: [],
+		}),
+	});
 	return `Compacted context from ${messages.length} to ${result.messages.length} messages.`;
 }
 

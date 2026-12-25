@@ -723,6 +723,14 @@ export function useChatSession(
 	const [error, setError] = useState<string | null>(null);
 	const [toolCalls, setToolCalls] = useState(0);
 	const [tokensIn, setTokensIn] = useState(0);
+	// Replaces the stale usage-derived context ring value right after a manual
+	// /compact; any new provider usage report (tokensIn change) retires it.
+	const [compactedTokensIn, setCompactedTokensIn] = useState<
+		number | undefined
+	>(undefined);
+	useEffect(() => {
+		setCompactedTokensIn(undefined);
+	}, [tokensIn]);
 	const [tokensOut, setTokensOut] = useState(0);
 	const [cacheReadTokens, setCacheReadTokens] = useState(0);
 	const [totalCostUsd, setTotalCostUsd] = useState(0);
@@ -1999,7 +2007,7 @@ export function useChatSession(
 			if (record.sessionId !== activeSessionIdRef.current) return;
 			const text = record.text?.trim();
 			if (!text) return;
-			toast({
+			const handle = toast({
 				title: record.command ? `/${record.command}` : undefined,
 				description: createElement(
 					"span",
@@ -2007,6 +2015,27 @@ export function useChatSession(
 					text,
 				),
 			});
+			// The toaster never auto-dismisses on its own; a lingering card
+			// sits on top of the transcript (and of screenshots taken right
+			// after /compact), so retire it shortly.
+			setTimeout(() => handle.dismiss(), 4000);
+		});
+	}, [subscribeToEnvironment]);
+
+	// Manual /compact keeps the saved transcript intact, so the usage-derived
+	// context ring would stay stale; adopt the sidecar's compacted working
+	// context estimate until the next usage report replaces it.
+	useEffect(() => {
+		return subscribeToEnvironment("session_context_compacted", (payload) => {
+			if (!payload || typeof payload !== "object") return;
+			const record = payload as {
+				sessionId?: string;
+				estimatedContextTokens?: number;
+			};
+			if (record.sessionId !== activeSessionIdRef.current) return;
+			if (typeof record.estimatedContextTokens === "number") {
+				setCompactedTokensIn(record.estimatedContextTokens);
+			}
 		});
 	}, [subscribeToEnvironment]);
 
@@ -4960,7 +4989,7 @@ export function useChatSession(
 	const summary = useMemo(
 		() => ({
 			toolCalls,
-			tokensIn,
+			tokensIn: compactedTokensIn ?? tokensIn,
 			tokensOut,
 			cacheReadTokens,
 			totalCostUsd,
@@ -4968,6 +4997,7 @@ export function useChatSession(
 			deletions: diffSummary.deletions,
 		}),
 		[
+			compactedTokensIn,
 			diffSummary.additions,
 			diffSummary.deletions,
 			tokensIn,

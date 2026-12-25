@@ -385,7 +385,7 @@ function toolResultTextLength(content: ToolResultContent["content"]): number {
 	}, 0);
 }
 
-function truncateMessageText(
+export function truncateMessageText(
 	message: MessageWithMetadata,
 	maxChars: number,
 ): MessageWithMetadata {

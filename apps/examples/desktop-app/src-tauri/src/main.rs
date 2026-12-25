@@ -369,12 +369,22 @@ impl DesktopBackendState {
                 #[cfg(unix)]
                 let _ = Command::new("kill").arg(child.id().to_string()).status();
                 // Windows has no SIGTERM equivalent, so terminate outright.
-                // Reap the child too: TerminateProcess is quick, and the
-                // update-restart path needs the bundled CLI's file lock
-                // released before the NSIS installer replaces it.
+                // Kill the whole tree: the backend spawns children of its own
+                // (`cline-cli.exe --cline-hub-daemon`), and terminating only
+                // the direct child orphans them. Reap the child too: this is
+                // quick, and the update-restart path needs the bundled CLI's
+                // file lock released before the NSIS installer replaces it.
                 #[cfg(not(unix))]
                 {
-                    let _ = child.kill();
+                    let mut taskkill = Command::new("taskkill");
+                    taskkill.args(["/F", "/T", "/PID", &child.id().to_string()]);
+                    hide_console_window(&mut taskkill);
+                    if !taskkill
+                        .output()
+                        .is_ok_and(|output| output.status.success())
+                    {
+                        let _ = child.kill();
+                    }
                     let _ = child.wait();
                 }
             }
@@ -417,6 +427,31 @@ fn hide_console_window(command: &mut Command) {
 
 #[cfg(not(windows))]
 fn hide_console_window(_command: &mut Command) {}
+
+/// Orphans from earlier runs (e.g. a hub daemon that outlived a crashed app)
+/// are never tracked in `DesktopBackendState`, so `stop()` cannot see them:
+/// they keep holding the hub port and lock `cline-cli.exe`, which blocks the
+/// NSIS installer. Full-quit paths sweep them by force-killing every
+/// `cline-cli.exe` / legacy `code-sidecar.exe` whose executable lives under
+/// this app's install directory, leaving other installs untouched.
+#[cfg(windows)]
+fn sweep_orphaned_helper_processes() {
+    let Some(install_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
+    else {
+        return;
+    };
+    let dir = install_dir.display().to_string().replace('\'', "''");
+    let script = format!("$dir = '{dir}'; Get-CimInstance Win32_Process -Filter \"Name='cline-cli.exe' OR Name='code-sidecar.exe'\" | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath -like ($dir + '\\*') }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}");
+    let mut command = Command::new("powershell");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    hide_console_window(&mut command);
+    let _ = command.output();
+}
+
+#[cfg(not(windows))]
+fn sweep_orphaned_helper_processes() {}
 
 fn resolve_workspace_root(launch_cwd: &str) -> String {
     let mut command = Command::new("git");
@@ -956,6 +991,9 @@ fn apply_staged_update(app: &tauri::AppHandle) {
     // first. On Windows this also releases the bundled CLI's file lock,
     // which the NSIS installer needs in order to replace it.
     backend_state.stop();
+    // Same reason for orphans the state never tracked: a stray hub daemon
+    // from an earlier run locks cline-cli.exe and fails the install.
+    sweep_orphaned_helper_processes();
     // Windows and Linux: install the bytes staged by the background cycle.
     // On Windows install() launches the NSIS installer (which relaunches the
     // app when done) and exits this process, so it only returns on failure.
@@ -1751,12 +1789,22 @@ fn main() {
                 has_visible_windows: false,
                 ..
             } => show_main_window(app_handle),
-            RunEvent::ExitRequested { .. } | RunEvent::Exit => {
+            RunEvent::ExitRequested { .. } => {
                 app_handle.state::<terminal::TerminalState>().kill_all();
                 app_handle
                     .state::<Arc<DesktopBackendState>>()
                     .inner()
                     .stop();
+            }
+            RunEvent::Exit => {
+                app_handle.state::<terminal::TerminalState>().kill_all();
+                app_handle
+                    .state::<Arc<DesktopBackendState>>()
+                    .inner()
+                    .stop();
+                // The tray's Quit is a full exit: after stopping the tracked
+                // backend tree, also clear orphaned helpers from earlier runs.
+                sweep_orphaned_helper_processes();
             }
             _ => {}
         });
